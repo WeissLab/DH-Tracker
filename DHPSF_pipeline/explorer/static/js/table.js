@@ -17,8 +17,9 @@ const COLS = [
   { key: 'bright', label: 'bright', d: 0, title: 'brightness (%): median weaker-lobe amplitude relative to the tracks within 150 px', optional: 'bright' },
   { key: 'motion', label: 'motion', title: 'motion type of the whole track (aTrack-style likelihood-ratio test): directed, confined or Brownian', optional: 'motionClass',
     render: (s) => (Number.isFinite(s.motion) ? `<span class="mc mc${s.motion}">${['Brownian', 'confined', 'directed'][s.motion]}</span>` : '') },
-  { key: 'moving', label: 'moving', d: 0, title: 'frames in the moving state (P > 0.5; ExaTrack-style two-state model)', optional: 'pMoving' },
-  { key: 'speed', label: 'speed', d: 3, title: 'mean speed while moving (µm per frame, or µm/s if a frame interval was given)', optional: 'speedWhileMoving' },
+  { key: 'moving', label: 'moving', d: 0, title: 'Fitted frames with P(moving) > 0.5 after filters. A range indicates an ambiguous rounded probability in an older fit.', optional: 'pMoving',
+    render: s => s.movingMax > s.moving ? `${s.moving}–${s.movingMax}` : fmt(s.moving, 0) },
+  { key: 'speed', label: 'speed', d: 3, optional: 'speedWhileMoving' },
 ];
 const RH = 24;                 // row height (px)
 let sortKey = 'id', sortDir = 1;
@@ -59,8 +60,21 @@ export function initTable() {
   on('panel', refreshTable);
 }
 
-function cols() { return COLS.filter((c) => !c.optional || (S.ds && S.ds.has[c.optional])); }
-const grid = () => cols().map((c) => (c.key === 'id' ? '1.3fr' : '1fr')).join(' ');
+function cols() {
+  return COLS.filter(c => !c.optional || S.ds?.has[c.optional]).map(c => {
+    if (c.key !== 'speed') return c;
+    const timing = S.ds.motionTiming, unit = timing?.time_unit;
+    const units = unit === 's' ? 'µm/s' : unit === 'frame' ? 'µm/frame' : 'unit unknown';
+    const dt = timing?.frame_interval_ms;
+    const estimate = timing?.interval_source?.startsWith('estimated') ? ' (est.)' : '';
+    const interval = dt ? ` using ${dt} ms between frames${estimate}` : '';
+    return { ...c, label: `speed (${units})${estimate}`, title: `Mean 3D speed while moving, ${units}${interval}` };
+  });
+}
+const grid = () => cols().map(c => {
+  const width = c.key === 'speed' ? 1.6 : c.key === 'id' || c.key === 'motion' ? 1.3 : 1;
+  return `minmax(0, ${width}fr)`;
+}).join(' ');
 
 export function refreshTable() {
   if (!visible()) return;
@@ -85,6 +99,7 @@ export function refreshTable() {
 
 function paint() {
   if (!visible() || !rows) return;
+  head.style.paddingRight = `${scroller.offsetWidth - scroller.clientWidth}px`;
   const cs = cols(), g = grid();
   const top = scroller.scrollTop, h = scroller.clientHeight;
   const i0 = Math.max(0, Math.floor(top / RH) - 5), i1 = Math.min(rows.length, Math.ceil((top + h) / RH) + 5);

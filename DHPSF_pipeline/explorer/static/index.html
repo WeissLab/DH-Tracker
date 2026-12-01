@@ -145,7 +145,7 @@
             <label class="span2" title="Remove the calibrated sideways shift of the bead midpoint with depth (xCorrected/yCorrected)"><input type="checkbox" id="cCorr"> lateral correction</label>
             <label title="Remove whole-field XY shake (median bead motion per frame); the movie frames are shifted too"><input type="checkbox" id="cXY"> XY stabilized</label>
             <label title="Remove whole-field z drift (median bead z change, smoothed over time)"><input type="checkbox" id="cZ"> Z stabilized</label>
-            <label class="span2" id="cRefWrap" title="Positions refined by the motion analysis: a Kalman smoother runs over each whole track with its own motion model (Brownian, confined or directed), which averages out localization noise, mostly in z. Model-based: an abrupt real jump is spread over a few frames. The movie overlay stays on the raw positions."><input type="checkbox" id="cRef"> refined positions (motion analysis)</label>
+            <label class="span2" id="cRefWrap" title="Positions refined by the motion analysis: a Kalman smoother runs over each whole track with its own motion model (Brownian, confined or directed), which averages out localization noise, mostly in z. An abrupt jump can be spread across frames. A displacement lasting only one frame can disappear from the refined trajectory. The movie overlay shows the measured positions."><input type="checkbox" id="cRef"> refined positions (motion analysis)</label>
             <label id="ovRejWrap" class="span2" title="Transient / likely-noise tracks from {movie}_rejected.csv"><input type="checkbox" id="ovRej"> rejected tracks (grey)</label>
           </div>
           <div id="coordInfo" class="hint"></div>
@@ -155,7 +155,9 @@
           <summary>Motion analysis <span id="motionBadge" class="badge hidden"></span></summary>
           <div id="motionInfo" class="hint"></div>
           <div class="grid2">
-            <label title="Time between frames. Gives D in µm²/s and speeds in µm/s; empty: per-frame units">frame interval (ms) <input id="motionDt" type="number" min="0" step="0.1" placeholder="per frame"></label>
+            <label title="Time between consecutive frames. Enter an interval for speeds in µm/s, or leave empty for µm/frame.">repetition interval (ms) <input id="motionDt" type="number" min="0" step="any" placeholder="per frame"></label>
+            <button id="motionRecordedDt" type="button" class="hidden">use recorded interval</button>
+            <div class="hint span2">For Lyndsey’s cropped movies without timestamps, the estimate is exposure + 5 ms. The 1, 5 and 10 ms exposures give estimated intervals of 6, 10 and 15 ms. Use the recorded interval when available.</div>
             <label class="span2" title="Over time: a two-state moving/still model, or ordered stages for an experiment with a known sequence (still → indent → hold → retract → still; each bead can skip stages, e.g. never retract; from any stage a bead can also move for another reason, e.g. pushed by a cell: “other moving”)">model over time
               <select id="motionStages"><option value="">moving / still</option><option value="indentation">indentation stages</option></select></label>
             <button id="motionRun" title="Classify every track, find when each bead moves and refine positions (about 10–40 seconds)">run motion analysis</button>
@@ -263,7 +265,7 @@
       <div class="pane-tools">
         <select id="dfShow" title="How to draw the deformation: the median plane warped in 3D, or the same plane seen from above as a map"><option value="sheet">warped plane</option><option value="map">map (top view)</option></select>
         <select id="dfQty" title="What to colour by. z is height (up = toward the indenter, which comes from above), so an indentation is negative Δz."><option value="uz">Δz</option><option value="mag">|u| total</option><option value="lat">|u| lateral</option><option value="ux">Δx</option><option value="uy">Δy</option>
-          <optgroup label="strain (in-plane)"><option value="areal">areal strain</option><option value="shear">shear</option><option value="tilt">surface tilt</option></optgroup></select>
+          <optgroup label="strain and orientation"><option value="areal">areal strain</option><option value="shear">shear</option><option value="tilt" title="Angle of the deformed sheet to laboratory XY, including its initial slope">surface tilt</option></optgroup></select>
         <label id="dfDepthWrap" title="The beads' median plane in the middle; slide right for a plane deeper in the sample, left for one higher up">depth <input id="dfDepth" type="range" min="0" max="100" value="50"></label>
         <label id="dfWarpWrap" title="Displacements drawn this many times larger (1 = true size; z is also stretched by the axis aspect, see the info line)">warp × <input id="dfWarp" type="number" min="0.1" step="1" value="1" style="width:4em"></label>
         <label title="Reference (undeformed) frame; the field shows the displacement from it to the current movie frame. Shared with Controls › Displacement field (A).">ref <input id="dfRef" type="number" min="1" value="1" style="width:4.5em"></label>
@@ -279,7 +281,7 @@
             <div class="df-auto-row"><label title="Smoothing length of the interpolation in µm; type a value, or auto">smoothing µm <input id="dfEll" type="number" min="0" step="5" placeholder="auto" style="width:6.5em"></label>
               <button id="dfEllAuto" class="auto-btn" title="Automatic smoothing: fitted to the data by maximum likelihood">auto</button></div>
             <hr>
-            <button id="dfExField" title="The warped plane (current depth) at every frame of the frame range (Filters): grid positions, ux/uy/uz, areal strain, shear, tilt → CSV + MAT, and a VTK file per frame for ParaView (opens as an animation). Saved in results/exports.">field → CSV / MAT / VTK</button>
+            <button id="dfExField" title="The warped plane (current depth) at every frame of the frame range (Filters): grid positions, ux/uy/uz, areal strain, shear, surface tilt and bead support → CSV + MAT, and a VTK file per frame for ParaView (opens as an animation). Saved in results/exports.">field → CSV / MAT / VTK</button>
             <button id="dfExMp4" title="Record the current view (camera, colouring, warp) over the frame range (Filters) at 10 frames/s → MP4 (WebM if the browser cannot make MP4). Saved in results/exports.">animation → MP4</button>
             <button id="dfExGif" title="The same animation as a GIF (800 px wide), e.g. for slides">animation → GIF</button>
             <button class="exOpenFolder" title="Open this run's exports folder in File Explorer">📂 open export folder</button>
@@ -356,9 +358,19 @@
         <ul id="anMovies" class="an-list"></ul>
         <div id="anSiblings" class="hidden"><button id="anAddSiblings" class="linkish"></button></div>
         <div class="an-grid">
-          <label title="Time between movie frames. Used for the motion analysis (D in µm²/s, speeds in µm/s); empty: per-frame units">frame interval (ms, optional) <input id="anFrameDt" type="number" min="0" step="0.1" placeholder="per frame"></label>
+          <label>Motion timing <select id="anTimingMode">
+            <option value="">Per frame</option>
+            <option value="recorded">Each movie’s timestamps</option>
+            <option value="lyndsey">Timestamps or Lyndsey’s estimate</option>
+            <option value="shared">Enter a shared interval</option>
+          </select></label>
+          <label id="anFrameDtLabel" class="hidden">Shared repetition interval (ms) <input id="anFrameDt" type="number" min="0" step="any"></label>
         </div>
+        <div id="anTimingHint" class="hint"></div>
         <div class="an-path"><input id="anMovieIn" type="text" spellcheck="false" placeholder="path to a movie .tif (Enter adds; several paths can be pasted)"><button id="anMovieBrowse">Browse…</button></div>
+        <label for="anCamera">Camera noise calibration (optional)</label>
+        <div class="an-path"><input id="anCamera" type="text" spellcheck="false" placeholder="camera .npz file or folder of exposure-matched maps"><button id="anCameraBrowse">Browse…</button></div>
+        <div id="anCameraInfo" class="hint"></div>
         <details id="anThrSec" class="an-more">
           <summary>Bead detection <span id="anThrSummary" class="dim an-note">auto</span></summary>
           <div id="anThrEmpty" class="hint">Add a movie first.</div>
@@ -420,7 +432,7 @@
     <div id="fbList" class="fb-list" tabindex="0"></div>
     <div class="an-actions">
       <span id="fbSelInfo" class="dim"></span><span class="spacer"></span>
-      <button id="fbCancel">Cancel</button><button id="fbOk" class="primary" disabled>Select</button>
+      <button id="fbCancel">Cancel</button><button id="fbFolder" class="hidden">Use this folder</button><button id="fbOk" class="primary" disabled>Select</button>
     </div>
   </div>
 </div>

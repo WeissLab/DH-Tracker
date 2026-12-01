@@ -5,14 +5,14 @@ export function setPxUm(value) { if (Number.isFinite(value) && value > 0) PX_UM 
 
 // Every data request names this page's run, so pages showing different runs do not interfere
 // (the server's "active" run is only the default for a newly opened page).
-export function withRun(url) {
-  if (!S.run || !url.startsWith('/api/') || url.startsWith('/api/runs') || /[?&]run=/.test(url)) return url;
-  return `${url}${url.includes('?') ? '&' : '?'}run=${encodeURIComponent(S.run)}`;
+export function withRun(url, run = S.run) {
+  if (!run || !url.startsWith('/api/') || url.startsWith('/api/runs/select') || /[?&]run=/.test(url)) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}run=${encodeURIComponent(run)}`;
 }
 
 export const S = {
   runs: [],             // result sets from /api/runs
-  run: null,            // active run id (e.g. 'results_v2', 'runs/<name>')
+  run: null,            // resolved result directory or a built-in results folder name
   starred: new Set(),   // starred track ids (pipeline track numbers; saved per run + movie in this browser)
   movies: [],
   movie: null,          // name

@@ -14,6 +14,181 @@ def make(tracks, sig=(.06, .06, .6)):
 
 
 class TrackAnalysisTests(unittest.TestCase):
+    def test_cli_signals_when_every_movie_has_been_skipped(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'run_info.json').write_text(json.dumps(dict(pixel_size_um=.3, movies=['blank'])))
+            (root/'blank_localizations.csv').write_text('frame_number,track_number,xMean,yMean,zMicrons,xPrecisionPx,yPrecisionPx,zPrecisionUm\n')
+            with self.assertRaises(SystemExit) as exit_status:
+                TA.main([directory, '--coords', 'raw'])
+            self.assertEqual(exit_status.exception.code, TA.MOTION_NO_ELIGIBLE_TRACKS)
+            self.assertEqual(json.loads((root/'track_motion_summary.json').read_text())['blank']['status'], 'skipped')
+
+    def test_legacy_stage_analysis_uses_lab_z_and_exports_source_units(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        observations = []
+        def stages(data, fit, cls, names, **kwargs):
+            obs = data['obs']
+            observations.append(obs.copy())
+            post = np.zeros((*obs.shape[:2], 2*len(names)))
+            post[..., 0] = 1.
+            return SimpleNamespace(describe=lambda: {}), post, np.diff(obs, axis=1, prepend=obs[:, :1])
+        with tempfile.TemporaryDirectory() as tmp, TA._threads(1), patch.object(TA, 'fit_stages', stages):
+            states = []
+            xyz = np.cumsum(np.random.default_rng(31).normal([0., 0., -.12], .04, (15, 3)), axis=0)
+            for direction, sign in [('up', 1.), ('stack', -1.)]:
+                path = Path(tmp)/direction
+                path.mkdir()
+                info = dict(pixel_size_um=.5, movies={'bead':{}}, z_convention=direction)
+                (path/'run_info.json').write_text(json.dumps(info))
+                rows = np.column_stack((np.arange(1, 16), np.ones(15), xyz*[1., 1., sign], np.full((15, 3), .03)))
+                np.savetxt(path/'bead_localizations.csv', rows, delimiter=',', comments='',
+                           header='frame_number,track_number,xMean,yMean,zMicrons,xPrecisionPx,yPrecisionPx,zPrecisionUm')
+                TA.analyse(path, coords='raw', stages=('still', 'indent'), kappa=1., frame_interval_ms=6.)
+                states.append(np.genfromtxt(path/'bead_motion_states.csv', names=True, delimiter=','))
+            np.testing.assert_array_equal(*observations)
+            for name in states[0].dtype.names:
+                sign = -1. if name in ('vz','refine_dz_um') else 1.
+                np.testing.assert_array_equal(states[0][name], sign*states[1][name])
+
+    def test_single_track_fits_are_invariant_to_batch_padding(self):
+        rng = np.random.default_rng(294)
+        obs = np.cumsum(rng.normal(0, .24, (4, 18, 3)), axis=1)
+        data = make(obs, (.025, .025, .07))
+        padded = dict(data, T=42, obs=np.pad(data['obs'], ((0, 0), (0, 24), (0, 0))),
+                      mask=np.pad(data['mask'], ((0, 0), (0, 24))),
+                      var=np.pad(data['var'], ((0, 0), (0, 24), (0, 0)), constant_values=1.))
+        with TA._threads(1):
+            fits = [TA.fit_single_models(d, kappa=(1., 1.5, 2.)) for d in (data, padded)]
+        for key in ('ll_brownian', 'll_confined', 'll_directed', 'd_brownian', 'mean_speed'):
+            np.testing.assert_allclose(fits[0][key], fits[1][key], rtol=1e-7, atol=1e-8, err_msg=key)
+
+    def test_mixed_batch_continues_after_movie_with_no_eligible_track(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory, TA._threads(1):
+            path = Path(directory)
+            (path/'run_info.json').write_text(json.dumps(dict(pixel_size_um=.3, movies={'blank': {}, 'bead': {}})))
+            header = 'frame_number,track_number,xMean,yMean,zMicrons,xPrecisionPx,yPrecisionPx,zPrecisionUm'
+            csv = path/'bead_localizations.csv'
+            xyz = np.cumsum(np.random.default_rng(43).normal(0, .12, (15, 3)), axis=0)
+            rows = np.column_stack((np.arange(1, 16), np.ones(15), xyz, np.full((15, 3), .05)))
+            np.savetxt(path/'blank_localizations.csv', rows[:0], header=header, delimiter=',', comments='')
+            np.savetxt(csv, rows, header=header, delimiter=',', comments='')
+            (path/'camera_assumptions.json').write_text(json.dumps(dict(movie='bead', frame_interval_ms=6,
+                                                                       timing_status='estimated exposure + 5 ms')))
+            switching = TA.fit_switching
+            def near_threshold(*args, **kwargs):
+                model, probability, velocity = switching(*args, **kwargs)
+                probability[0, 0] = np.nextafter(.5, 1.)
+                return model, probability, velocity
+            with patch.object(TA, 'fit_switching', near_threshold):
+                report = TA.analyse(path, coords='raw', frame_interval_ms=6)
+            self.assertEqual(report['blank']['status'], 'skipped')
+            self.assertEqual(report['bead']['tracks'], 1)
+            self.assertEqual(report['bead']['frame_interval_ms'], 6)
+            saved = json.loads((path/'track_motion_summary.json').read_text())
+            self.assertEqual(saved['blank'], report['blank'])
+            self.assertEqual(saved['bead']['min_points'], 10)
+            self.assertEqual(saved['bead']['frame_interval_source'], 'estimated exposure + 5 ms')
+            states = np.genfromtxt(path/'bead_motion_states.csv', names=True, delimiter=',')
+            self.assertEqual(len(states), 15)
+            self.assertEqual(states['p_moving'][0], np.nextafter(.5, 1.))
+            track = np.genfromtxt(path/'bead_track_motion.csv', names=True, delimiter=',')
+            self.assertEqual((states['p_moving'] > .5).sum(), track['frames_moving'])
+            with self.assertRaises(TA.NoEligibleTracks):
+                TA.analyse(path, movie='blank', coords='raw')
+            rows[-1, 0] = rows[-2, 0]
+            np.savetxt(csv, rows, header=header, delimiter=',', comments='')
+            with self.assertRaisesRegex(ValueError, 'same frame'):
+                TA.load_tracks(csv, .3, coords='raw')
+
+    def test_mixed_intervals_rescale_exported_motion_and_preserve_the_fit(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory, TA._threads(1):
+            root = Path(directory)
+            times = {'fast': (6, 'estimated exposure + 5 ms'), 'slow': (10, 'measured from movie frame timestamps')}
+            movies = {name: dict(motion_timing=dict(frame_interval_ms=ms, frame_interval_source=source))
+                      for name, (ms, source) in times.items()}
+            (root/'run_info.json').write_text(json.dumps(dict(pixel_size_um=.3, movies=movies)))
+            xyz = np.cumsum(np.random.default_rng(34).normal(.13, .11, (19, 3)), axis=0)
+            rows = np.column_stack((np.arange(1, 20), np.ones(19), xyz, np.full((19, 3), .04)))
+            header = 'frame_number,track_number,xMean,yMean,zMicrons,xPrecisionPx,yPrecisionPx,zPrecisionUm'
+            for name in movies:
+                np.savetxt(root/f'{name}_localizations.csv', rows, header=header, delimiter=',', comments='')
+            report = TA.analyse(root, coords='raw', kappa=1., use_run_timing=True)
+            for name, (ms, source) in times.items():
+                self.assertEqual((report[name]['frame_interval_ms'], report[name]['frame_interval_source']), (ms, source))
+            def results(suffix):
+                return [np.genfromtxt(root/f'{name}_{suffix}.csv', names=True, delimiter=',', encoding='utf-8')
+                        for name in ('fast', 'slow')]
+            fast, slow = results('motion_states')
+            for key in ('vx', 'vy', 'vz'):
+                np.testing.assert_allclose(fast[key]*6, slow[key]*10, rtol=1e-4)
+            for key in ('p_moving', 'refine_dx_px', 'refined_sd_x_px'):
+                np.testing.assert_array_equal(fast[key], slow[key])
+            fast, slow = results('track_motion')
+            for key in ('D', 'directed_mean_speed', 'directed_max_speed'):
+                np.testing.assert_allclose(fast[key]*6, slow[key]*10, rtol=1e-4)
+            report = TA.analyse(root, movie='slow', coords='raw', kappa=1.)
+            self.assertEqual(report['slow']['time_unit'], 'frame')
+            self.assertIsNone(report['slow']['frame_interval_source'])
+
+    def test_error_scale_uses_variance_at_shared_observations(self):
+        # High-noise observations separated by gaps never contribute a pair of consecutive steps.
+        rng = np.random.default_rng(77)
+        mask = np.ones((220, 70), bool)
+        mask[:, 40:] = False
+        mask[:, 41::2] = True
+        var = np.full((*mask.shape, 3), .1**2)
+        var[:, 40:] = .9**2
+        factors = np.array([2., 7., 1.])
+        obs = rng.normal(size=var.shape) * np.sqrt(var) * factors
+        data = dict(obs=obs, var=var, mask=mask)
+        applied, details = TA.estimate_error_scale(data, return_details=True)
+        np.testing.assert_allclose(details['before_limits_xyz'], factors, rtol=.12)
+        self.assertEqual(applied[1], 4.)
+        self.assertEqual(details['tracks_used'], len(mask))
+        wider = TA.estimate_error_scale(data, max_scale=10)
+        np.testing.assert_allclose(wider, details['before_limits_xyz'])
+        mask[:, :] = False
+        fallback, details = TA.estimate_error_scale(data, return_details=True)
+        np.testing.assert_array_equal(fallback, np.ones(3))
+        self.assertIsNone(details['before_limits_xyz'])
+        self.assertEqual(details['tracks_used'], 0)
+
+    def test_reruns_preserve_sibling_motion_summaries(self):
+        import json
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            results = Path(directory)
+            path = results/'track_motion_summary.json'
+            original = {'legacy': {'time_unit': 's'}, 'updated': {'tracks': 3}}
+            path.write_text(json.dumps(original))
+            entries = {'updated': {'tracks': 5}, 'new': {'tracks': 8}}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(TA._save_movie_summary, results, name, value)
+                        for name, value in entries.items()]
+                for job in jobs:
+                    job.result()
+            self.assertEqual(json.loads(path.read_text()), {**original, **entries})
+
     def test_brownian_likelihood_is_exact(self):
         # Kalman log-likelihood (conditioned on the first point) equals the Gaussian likelihood of the increments' model
         rng = np.random.default_rng(1)
@@ -45,6 +220,30 @@ class TrackAnalysisTests(unittest.TestCase):
         cov = prior-G@prior[1:, :]
         np.testing.assert_allclose(r[0].numpy(), mean, atol=1e-9)
         np.testing.assert_allclose(rv[0].numpy(), np.broadcast_to(np.diag(cov)[:, None], (T, 3)), atol=1e-9)
+
+    def test_gap_is_prediction_only_for_likelihood_smoothed_positions_and_variance(self):
+        rng = np.random.default_rng(57)
+        T, d, s = 65, .72, .23
+        t = np.arange(T)
+        seen = np.array([0, 1, 2, T-2, T-1])
+        mask = np.isin(t, seen)
+        y = 600 + rng.normal(size=(T, 3))
+        prior = s*s + d*d*np.minimum.outer(t, t)
+        cross = prior[:, seen[1:]]
+        cov = cross[seen[1:]] + s*s*np.eye(len(seen)-1)
+        gain = np.linalg.solve(cov, cross.T).T
+        mean = y[0] + gain @ (y[seen[1:]] - y[0])
+        variance = np.diag(prior - gain @ cross.T)
+        for fill in (0., np.nan):
+            obs = torch.as_tensor(np.where(mask[:, None], y, fill))[None]
+            err = torch.as_tensor(np.where(mask[:, None], np.full_like(y, s*s), fill))[None]
+            ll, _, pos, pvar = TA._kalman('brownian', obs, err, torch.as_tensor(mask)[None],
+                                         d=torch.tensor([d]), smooth=True, positions=True)
+            from scipy.stats import multivariate_normal
+            expected = sum(multivariate_normal.logpdf(y[seen[1:], a]-y[0, a], cov=cov) for a in range(3))
+            self.assertAlmostEqual(ll.item(), expected, places=9)
+            np.testing.assert_allclose(pos[0], mean, rtol=0, atol=1e-9)
+            np.testing.assert_allclose(pvar[0], np.broadcast_to(variance[:, None], y.shape), rtol=0, atol=1e-9)
 
     def test_refined_positions_reduce_error(self):
         rng = np.random.default_rng(4)
@@ -80,6 +279,8 @@ class TrackAnalysisTests(unittest.TestCase):
             tracks.append(np.cumsum(steps, 0)+rng.normal(0, 1, (T, 3))*np.array([.06, .06, .6]))
         data = make(tracks)
         data['mask'][2, 5:8] = False                                  # missing frames too
+        data['obs'][2, 5:8] = np.nan
+        data['var'][2, 5:8] = np.nan
         obs, var, mask = torch.as_tensor(data['obs']), torch.as_tensor(data['var']), torch.as_tensor(data['mask'])
         for states, M in ((('diffusive', 'directed', 'confined'), 5), (('diffusive', 'directed'), 1)):
             model = TA.MultiStateModel(states, M=M)

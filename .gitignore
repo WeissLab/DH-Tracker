@@ -13,3 +13,6 @@ __pycache__/
 
 # written by the installer in each installed copy
 version.txt
+.dhtracker-python
+.dhtracker-setup-pending
+.dhtracker-install.lock

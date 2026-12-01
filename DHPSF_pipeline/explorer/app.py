@@ -30,17 +30,21 @@ import argparse
 import collections
 import csv
 import datetime as _dt
+import errno
+import hashlib
 import io
 import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,6 +58,11 @@ REPO = HERE.parent.parent  # the project folder (launchers, guide video)
 PIPELINE_DIR = HERE.parent  # <project>/DHPSF_pipeline
 sys.path.insert(0, str(PIPELINE_DIR))
 import user_settings  # noqa: E402  (the user's data and results folders)
+from result_io import (COORDINATE_PENDING, MOTION_NO_ELIGIBLE_TRACKS, REFINEMENT_DYNAMICS, camera_interval_assumption, content_sha256, create_run_directory, declared_movies, file_version, frame_count_from_info, localization_pending,
+                       motion_publish_marker, movie_pixel_calibration, movie_pixel_size, result_publish_lock, result_z_convention, run_motion_timing, saved_movie_settings, write_json_atomic, z_is_up)
+from tiff_stack import open_stack, stack_shape
+from acquisition_metadata import MOVIE_TIMING_MODES, camera_acquisition, labelled_exposure, movie_timing_options, recorded_timing, sidecar_metadata
+from camera_matching import resolve_camera
 RUNS_DIR = PIPELINE_DIR / "runs"            # main(): the chosen results folder, or --runs-dir
 ANALYZE_SCRIPT = PIPELINE_DIR / "analyze.py"  # overridable with --analyze-script (testing)
 
@@ -78,10 +87,17 @@ MIME = {
 # ----------------------------------------------------------------------------
 def find_localization_file(results: Path, movie: str) -> Path | None:
     """Prefer v2 ``{movie}_localizations.csv``; fall back to v1 ``{movie}_payload.csv``."""
-    for name in (f"{movie}_localizations.csv", f"{movie}_payload.csv"):
-        p = Path(results) / name
-        if p.is_file():
-            return p
+    folder = Path(results)
+    current = folder/f"{movie}_localizations.csv"
+    if current.is_file():
+        return current
+    legacy = folder/f"{movie}_payload.csv"
+    if legacy.is_file():
+        info = read_json_retry(folder/'run_info.json') or {}
+        records = info.get("movies")
+        entry = records.get(movie) if isinstance(records, dict) else None
+        if not (isinstance(entry, dict) and "localization_state" in entry):
+            return legacy
     return None
 
 
@@ -97,6 +113,12 @@ def find_rejected_file(results: Path, movie: str) -> Path | None:
 
 # -- motion analysis (track_analysis.py: aTrack-style classes, ExaTrack-style moving states) --
 MOTION_CODES = {"brownian": 0, "confined": 1, "directed": 2}
+TRACK_MOTION_COLUMNS = ("pMoving", "motionClass", "framesMoving", "speedWhileMoving", "dTrack")
+REFINEMENT_COLUMNS = {"refDx": "refine_dx_px", "refDy": "refine_dy_px", "refDz": "refine_dz_um",
+                      "refSdX": "refined_sd_x_px", "refSdY": "refined_sd_y_px", "refSdZ": "refined_sd_z_um"}
+MOTION_COLUMNS = {*TRACK_MOTION_COLUMNS, *REFINEMENT_COLUMNS, "stage"}
+PRECISION_SENSITIVE_COLUMNS = {*REFINEMENT_COLUMNS, "xPrecisionPx", "yPrecisionPx", "zPrecisionUm",
+                               "pMoving", "speedWhileMoving", "dTrack"}
 
 
 def motion_files(results: Path, movie: str):
@@ -105,15 +127,99 @@ def motion_files(results: Path, movie: str):
     return (t, s) if t.is_file() and s.is_file() else None
 
 
-def motion_state(results: Path, movie: str) -> str:
-    """'none', 'stale' (older than the localizations) or 'current'."""
+def stage_direction_stale(results, summary):
+    stages = summary.get('stages') if isinstance(summary, dict) else None
+    return bool(isinstance(stages, dict) and stages and (stages.get('direction_requires_refit') or
+                (not z_is_up(stages.get('direction_z_convention')) and z_is_stack(results))))
+
+
+def motion_pixel_size_stale(results, movie, summary):
+    info = read_json_retry(Path(results)/"run_info.json") or {}
+    # Fits written before per-movie scales were supported always used the run-wide value.
+    report = summary if isinstance(summary, dict) else {}
+    fitted = report.get('pixel_size_um', info.get('pixel_size_um'))
+    if fitted is None:
+        return False
+    if type(fitted) not in (float, int) or not math.isfinite(fitted) or fitted <= 0:
+        return True
+    return not math.isclose(movie_pixel_size(results, movie, info, fitted), fitted, rel_tol=1e-12)
+
+
+def published_camera(results, movie, info):
+    """Use the fit's saved assumptions even if a calibration file has since been replaced."""
+    movies = info.get('movies')
+    entry = movies.get(movie) if isinstance(movies, dict) else None
+    if isinstance(entry, dict) and isinstance(entry.get('camera_calibration'), dict):
+        return entry['camera_calibration']
+    if isinstance(entry, dict) and 'localization_state' in entry:
+        return None
+    path = Path(results)/'camera_assumptions.json'
+    archived = read_json_retry(path) if path.is_file() else None
+    if not isinstance(archived, dict) or archived.get('movie') != movie or not archived.get('camera_file'):
+        return None
+    selected = {**(info.get('movie_settings') or {}), **(entry.get('settings', {}) if isinstance(entry, dict) else {})}
+    actual = selected.get('camera_file')
+    if selected.get('noise_model') == 'lsq' or (actual and Path(actual) != Path(archived['camera_file'])):
+        return None
+    camera = {k: archived[k] for k in ('gain_status', 'gain_source', 'gain_electrons_per_adu') if k in archived}
+    camera['file'] = archived['camera_file']
+    camera['exposure_ms'] = archived.get('exposure_ms') or labelled_exposure(Path(camera['file']).stem)
+    return dict(selection='archived camera assumptions', map=camera, acquisition={}, compared_camera_settings=[], conflicts=[])
+
+
+def motion_timing(results: Path, movie: str, summary) -> dict:
+    """Recover the time base used for the published numbers, including older reports."""
+    report = summary if isinstance(summary, dict) else {}
+    dt = report.get("frame_interval_ms")
+    valid_dt = type(dt) in (float, int) and np.isfinite(dt) and dt > 0
+    unit = report.get("time_unit")
+    if unit is None and "frame_interval_ms" in report:
+        unit = "s" if valid_dt else "frame" if dt is None else None
+    if unit not in ("s", "frame") or (unit == "frame" and dt is not None):
+        unit = None
+    interval = dt if unit == "s" and valid_dt else None
+    camera_dt, camera_source = camera_interval_assumption(results, movie)
+    source = report.get("frame_interval_source", camera_source if interval == camera_dt else None)
+    timing = {"time_unit": unit, "frame_interval_ms": interval,
+              "interval_source": source if interval is not None and isinstance(source, str) else None}
+    if camera_dt is not None and camera_dt != interval:
+        timing.update(camera_interval_ms=camera_dt, camera_interval_source=camera_source)
+    return timing
+
+
+def motion_snapshot(results: Path, movie: str) -> tuple:
+    """Availability and file versions of this movie's published motion tables."""
+    if motion_publish_marker(Path(results), movie).exists():
+        return "incomplete", None, None
+    loc = find_localization_file(results, movie)
+    reports = read_json_retry(Path(results)/"track_motion_summary.json") or {}
+    report = reports.get(movie) if isinstance(reports, dict) else None
+    digest = report.get("source_sha256") if isinstance(report, dict) else None
+    if digest and (loc is None or content_sha256(loc, file_version(loc)) != digest):
+        return "stale", None, None
+    if isinstance(report, dict) and report.get("status") == "skipped":
+        version = tuple(report.get("source_version") or ())
+        changed = not digest and bool(version) and (loc is None or file_version(loc)[:2] != version)
+        return "stale" if changed else "skipped", version, None
     files = motion_files(results, movie)
     if not files:
-        return "none"
-    loc = find_localization_file(results, movie)
-    if loc is not None and min(f.stat().st_mtime for f in files) < loc.stat().st_mtime:
-        return "stale"
-    return "current"
+        return "none", None, None
+    try:
+        versions = tuple(file_version(f) for f in files)
+        table_digests = report.get("table_sha256") if isinstance(report, dict) else None
+        if table_digests and any(table_digests.get(f.name) != content_sha256(f, v) for f, v in zip(files, versions)):
+            return "stale", versions, None
+    except FileNotFoundError:  # a skip retired these tables after the first marker check
+        return "incomplete", None, None
+    if not digest and loc is not None and min(v[1] for v in versions) < loc.stat().st_mtime_ns:
+        return "stale", versions, None
+    if stage_direction_stale(results, report) or motion_pixel_size_stale(results, movie, report):
+        return "stale", versions, None
+    return "current", versions, motion_timing(Path(results), movie, report)
+
+
+def motion_state(results: Path, movie: str) -> str:
+    return motion_snapshot(results, movie)[0]
 
 
 def attach_motion(loc: dict, results: Path, movie: str) -> None:
@@ -126,29 +232,39 @@ def attach_motion(loc: dict, results: Path, movie: str) -> None:
     with open(tfile, newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
     per_track = {}
+    models = {}
     for r in rows:
         try:
             per_track[float(r["track_number"])] = (float(MOTION_CODES.get(r["motion_class"], np.nan)),
                                                    float(r["frames_moving"]), float(r["speed_while_moving"]), float(r["D"]))
         except (KeyError, ValueError):
             continue
+        if all(key in r for key in REFINEMENT_DYNAMICS):
+            try:
+                a, b, q00, q11, initial, ex, ey, ez = (float(r[key]) for key in REFINEMENT_DYNAMICS)
+                px, n = float(r['refine_pixel_size_um']), int(r['n_points'])
+                if (n > 0 and all(math.isfinite(v) for v in (a, b, q00, q11, initial, ex, ey, ez, px))
+                        and min(q00, q11, initial) >= 0 and min(ex, ey, ez, px) > 0):
+                    models[int(r['track_number'])] = dict(a=a, b=b, q00=q00, q11=q11, initial=initial,
+                                                          errorScale=[ex, ey, ez], pixelSize=px, count=n)
+            except (KeyError, TypeError, ValueError):
+                pass
     st = np.genfromtxt(sfile, delimiter=",", names=True)
     st = np.atleast_1d(st)
     key = [(int(f), int(t)) for f, t in zip(st["frame_number"], st["track_number"])]
     p = dict(zip(key, st["p_moving"].astype(float)))
     # refined positions (Kalman smoother): shifts to add to the coordinates, and their SDs
-    ref_names = {"refDx": "refine_dx_px", "refDy": "refine_dy_px", "refDz": "refine_dz_um",
-                 "refSdX": "refined_sd_x_px", "refSdY": "refined_sd_y_px", "refSdZ": "refined_sd_z_um"}
-    has_ref = all(c in (st.dtype.names or ()) for c in ref_names.values())
+    has_ref = all(c in (st.dtype.names or ()) for c in REFINEMENT_COLUMNS.values())
+    if has_ref and models:
+        loc["refinement_models"] = models
     has_stage = "stage" in (st.dtype.names or ())          # ordered-stages analysis (track_analysis --stages)
     row_of = {k: j for j, k in enumerate(key)}
     d = loc["data"]
     n = loc["n"]
     tid, fr = d["track_number"], d["frame_number"]
-    cols = {"pMoving": np.full(n, np.nan), "motionClass": np.full(n, np.nan), "framesMoving": np.full(n, np.nan),
-            "speedWhileMoving": np.full(n, np.nan), "dTrack": np.full(n, np.nan)}
+    cols = {c: np.full(n, np.nan) for c in TRACK_MOTION_COLUMNS}
     # per-localization columns copied from the states file: {explorer column: file column}
-    copy = {**(ref_names if has_ref else {}), **({"stage": "stage"} if has_stage else {})}
+    copy = {**(REFINEMENT_COLUMNS if has_ref else {}), **({"stage": "stage"} if has_stage else {})}
     cols.update({c: np.full(n, np.nan) for c in copy})
     for i in range(n):
         if not (np.isfinite(tid[i]) and np.isfinite(fr[i])):
@@ -176,29 +292,34 @@ LEGACY_Z_COLUMNS = ("zMicrons", "zStabilized", "refDz")
 
 def z_is_stack(results) -> bool:
     """True for a result folder in the old stack-index z convention (no z_convention "up" recorded)."""
-    for name in ("z_convention.json", "run_info.json"):
-        p = Path(results) / name
-        if p.is_file():
-            try:
-                if json.loads(p.read_text()).get("z_convention") == "up":
-                    return False
-            except (OSError, ValueError):
-                pass
-    return True
+    return not z_is_up(result_z_convention(results))
 
 
 def motion_info(state, movie: str) -> dict:
     """What the explorer shows about the motion analysis of one movie: status, summary, running job."""
     results = state.results
-    s = motion_state(results, movie)
-    summary = None
     p = Path(results) / "track_motion_summary.json"
-    if s != "none" and p.is_file():
-        try:
-            summary = json.loads(p.read_text()).get(movie)
-        except (OSError, ValueError):
-            summary = None
-    return {"state": s, "summary": summary, "job": state.motion_job(movie)}
+    for _ in range(2):
+        snapshot = motion_snapshot(results, movie)
+        s, _, timing = snapshot
+        summary = None
+        if s in ("current", "stale", "skipped") and p.is_file():
+            reports = read_json_retry(p)
+            summary = reports.get(movie) if isinstance(reports, dict) else None
+            if not isinstance(summary, dict):
+                summary = None
+        if snapshot == motion_snapshot(results, movie):
+            break
+    else:
+        s, summary, timing = "incomplete", None, None
+    if summary is not None:
+        interval = summary.get("frame_interval_ms")
+    else:
+        run_info = read_json_retry(Path(results) / "run_info.json") or {}
+        interval, _ = run_motion_timing(run_info, movie)
+    return {"state": s, "summary": summary, "timing": timing, "frame_interval_ms": interval, "job": state.motion_job(movie),
+            "pixel_size_stale": s == 'stale' and motion_pixel_size_stale(results, movie, summary),
+            "stage_direction_stale": s == 'stale' and stage_direction_stale(results, summary)}
 
 
 DRIFT_Z_SIGMA = 3.0   # frames; matches pipeline Config.drift_z_smooth_frames
@@ -238,6 +359,7 @@ def load_drift(path: Path) -> dict:
         out["dzRaw"] = np.where(np.isfinite(d["dzRaw"][ok][order]), d["dzRaw"][ok][order], 0.0)
     elif "dz" in d:
         out["dzRaw"], out["dz"] = out["dz"], smooth_series(out["dz"], DRIFT_Z_SIGMA)
+    out["z_smoothed_on_load"] = "dzRaw" not in d and "dz" in d
     out["path"] = str(path)
     out["n"] = int(len(out["frame_number"]))
     return out
@@ -259,6 +381,13 @@ def drift_lookup(drift: dict, frames: np.ndarray) -> tuple:
 STAB_COLUMNS = ("xStabilized", "yStabilized", "zStabilized")
 
 
+def lateral_xy(d: dict, corrected: bool) -> tuple:
+    if corrected and "xCorrected" in d and "yCorrected" in d:
+        return (np.where(np.isfinite(d["xCorrected"]), d["xCorrected"], d["xMean"]),
+                np.where(np.isfinite(d["yCorrected"]), d["yCorrected"], d["yMean"]))
+    return d["xMean"], d["yMean"]
+
+
 def add_stabilized_columns(loc: dict, drift: dict | None) -> list:
     """Add xStabilized/yStabilized/zStabilized computed from drift when the CSV lacks them.
 
@@ -266,25 +395,23 @@ def add_stabilized_columns(loc: dict, drift: dict | None) -> list:
     """
     if drift is None or all(c in loc["data"] for c in STAB_COLUMNS):
         return []
-    dx, dy, dz = drift_lookup(drift, loc["data"]["frame_number"])
-    src = {"xStabilized": ("xMean", dx), "yStabilized": ("yMean", dy), "zStabilized": ("zMicrons", dz)}
+    d = loc["data"]
+    dx, dy, dz = drift_lookup(drift, d["frame_number"])
+    x, y = lateral_xy(d, corrected=True)
     added = []
-    for c in STAB_COLUMNS:
-        if c not in loc["data"]:
-            base, d = src[c]
-            loc["data"][c] = loc["data"][base] - d
+    for c, base, shift in zip(STAB_COLUMNS, (x, y, d["zMicrons"]), (dx, dy, dz)):
+        if c not in d:
+            d[c] = base - shift
             loc["columns"].append(c)
             added.append(c)
     return added
 
 
 def coord_settings(mode) -> dict:
-    """Normalize a coordinate request: {corr, xy, z} flags, or a legacy mode string."""
-    if isinstance(mode, dict):
-        return {"corr": bool(mode.get("corr")), "xy": bool(mode.get("xy")), "z": bool(mode.get("z"))}
-    return {"raw": {"corr": False, "xy": False, "z": False},
-            "corrected": {"corr": True, "xy": False, "z": False},
-            "stabilized": {"corr": True, "xy": True, "z": True}}.get(str(mode), {"corr": False, "xy": False, "z": False})
+    """Normalize the explorer switches or a legacy coordinate mode string."""
+    if not isinstance(mode, dict):
+        mode = {"corr": mode in ("corrected", "stabilized"), "xy": mode == "stabilized", "z": mode == "stabilized"}
+    return {key: bool(mode.get(key)) for key in ("corr", "xy", "z", "refined")}
 
 
 def coord_label(c: dict) -> str:
@@ -292,6 +419,8 @@ def coord_label(c: dict) -> str:
     stab = [s for s, on in (("XY", c["xy"]), ("Z", c["z"])) if on]
     if stab:
         parts.append(" + ".join(stab) + " stabilized")
+    if c["refined"]:
+        parts.append("refined")
     return " · ".join(parts)
 
 
@@ -300,7 +429,7 @@ def analysis_columns(loc: dict, mode, drift: dict | None, pixel_size_um: float =
 
     corr: xCorrected/yCorrected (fallback xMean/yMean) instead of xMean/yMean;
     xy: minus the frame's XY drift (dx, dy); z: zMicrons minus the frame's z drift (dz).
-    x and y (image pixels, one-based) are then multiplied by pixel_size_um.
+    Refined mode adds the Kalman shifts before converting x and y from pixels to µm.
     Returns the columns plus the effective settings label (after fallbacks).
     """
     d = loc["data"]
@@ -309,18 +438,21 @@ def analysis_columns(loc: dict, mode, drift: dict | None, pixel_size_um: float =
         c["xy"] = c["z"] = False
     if not ("xCorrected" in d and "yCorrected" in d):
         c["corr"] = False
-    x = d["xCorrected"] if c["corr"] else d["xMean"]
-    y = d["yCorrected"] if c["corr"] else d["yMean"]
-    x = np.where(np.isfinite(x), x, d["xMean"])
-    y = np.where(np.isfinite(y), y, d["yMean"])
-    z = d["zMicrons"].copy()
+    x, y = lateral_xy(d, c["corr"])
+    z = d["zMicrons"]
     if c["xy"] or c["z"]:
         dx, dy, dz = drift_lookup(drift, d["frame_number"])
         if c["xy"]:
             x, y = x - dx, y - dy
         if c["z"]:
             z = z - dz
-    return {"xAnalysis": x * pixel_size_um, "yAnalysis": y * pixel_size_um, "zAnalysis": z, "mode": coord_label(c)}
+    c["refined"] = c["refined"] and all(k in d for k in ("refDx", "refDy", "refDz"))
+    if c["refined"]:
+        x = x + np.where(np.isfinite(d["refDx"]), d["refDx"], 0.0)
+        y = y + np.where(np.isfinite(d["refDy"]), d["refDy"], 0.0)
+        z = z + np.where(np.isfinite(d["refDz"]), d["refDz"], 0.0)
+    return {"xAnalysis": x * pixel_size_um, "yAnalysis": y * pixel_size_um, "zAnalysis": z,
+            "mode": coord_label(c), "settings": c}
 
 
 def load_localizations(path: Path, required=REQUIRED_COLUMNS) -> dict:
@@ -370,10 +502,18 @@ def localizations_to_json(loc: dict, decimals: int = 4) -> bytes:
         if fin.all() and np.all(a == np.round(a)):
             out_cols[c] = [int(v) for v in a]
         else:
-            r = np.round(a, decimals)
+            # Rounding small fitted uncertainties to zero would trigger the raw-error fallback.
+            # Preserve probabilities as well so the browser uses the model's threshold decision.
+            r = a if c in PRECISION_SENSITIVE_COLUMNS else np.round(a, decimals)
             out_cols[c] = [float(v) if f else None for v, f in zip(r.tolist(), fin.tolist())]
     payload = {"columns": loc["columns"], "n": loc["n"], "source": Path(loc["path"]).name,
                "data": out_cols}
+    if "motion_timing" in loc:
+        payload["motion_timing"] = loc["motion_timing"]
+    if "refinement_models" in loc:
+        payload["refinement_models"] = loc["refinement_models"]
+    if "table_version" in loc:
+        payload["table_version"] = loc["table_version"]
     return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
@@ -385,6 +525,49 @@ def safe_label(s: str, default: str = "export") -> str:
     return (s or default)[:60]
 
 
+def export_stamp() -> str:
+    return _dt.datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:12]
+
+
+def _finish_export(pending):
+    """Finish a fully written bundle after a process interruption, with the export lock held."""
+    if pending.exists():
+        for path in sorted(pending.iterdir(), key=lambda p: p.suffix == ".csv"):
+            target = pending.parent / path.name
+            if target.exists():
+                raise FileExistsError(f"export already exists: {target}")
+            path.rename(target)
+        pending.rmdir()
+
+
+@contextmanager
+def staged_export(out_dir):
+    """Write files privately, then publish the finished bundle. Expose its CSV last."""
+    from tempfile import TemporaryDirectory
+    from filelock import FileLock
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out_dir, prefix=".export-") as scratch:
+        stage = Path(scratch)
+        yield stage
+        names = [path.name for path in stage.iterdir()]
+        pending = out_dir / ".export-publishing"
+        with FileLock(str(out_dir / ".export.lock"), timeout=30):
+            _finish_export(pending)
+            for name in names:
+                if (out_dir / name).exists():
+                    raise FileExistsError(f"export already exists: {out_dir / name}")
+            stage.rename(pending)
+            try:
+                _finish_export(pending)
+            except OSError:
+                for name in names:
+                    if not (pending / name).exists():
+                        (out_dir / name).rename(pending / name)
+                pending.rename(stage)
+                raise
+
+
 def write_export(loc: dict, rows, out_dir: Path, movie: str, label: str,
                  extra: dict | None = None, timestamp: str | None = None,
                  drift: dict | None = None, overrides: dict | None = None,
@@ -392,7 +575,7 @@ def write_export(loc: dict, rows, out_dir: Path, movie: str, label: str,
     """Write the given row subset to ``<out_dir>/<ts>_<movie>_<label>.csv`` and ``.mat``.
 
     If ``drift`` is given and the table lacks xStabilized/yStabilized/zStabilized,
-    those columns are computed (xMean-dx, yMean-dy, zMicrons-dz) and included.
+    subtract drift from lateral-corrected XY (raw XY where unavailable) and zMicrons.
     ``overrides`` ({column: full-length array}) replaces or appends columns, e.g. the
     track_number from an interactive re-tracking.
     """
@@ -400,10 +583,20 @@ def write_export(loc: dict, rows, out_dir: Path, movie: str, label: str,
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    rows = np.asarray(sorted(set(int(r) for r in rows)), dtype=np.int64)
-    if rows.size and (rows.min() < 0 or rows.max() >= loc["n"]):
-        raise ValueError("row index out of range")
-    ts = timestamp or _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    if isinstance(rows, (str, bytes, dict)) or not hasattr(rows, "__iter__"):
+        raise ValueError("row indices must be a list of integers")
+    selected = set()
+    for row in rows:
+        if isinstance(row, (bool, np.bool_)) or not isinstance(row, (int, float, np.integer, np.floating, str)):
+            raise ValueError("row indices must be integers")
+        if isinstance(row, (float, np.floating)) and not row.is_integer():
+            raise ValueError("row indices must be finite integers")
+        index = int(row)
+        if not 0 <= index < loc["n"]:
+            raise ValueError("row index out of range")
+        selected.add(index)
+    rows = np.array(sorted(selected), dtype=np.int64)
+    ts = timestamp or export_stamp()
     stem = f"{ts}_{safe_label(movie, 'movie')}_{safe_label(label)}"
     csv_path = out_dir / f"{stem}.csv"
     mat_path = out_dir / f"{stem}.mat"
@@ -418,15 +611,39 @@ def write_export(loc: dict, rows, out_dir: Path, movie: str, label: str,
         tmp["data"][c] = arr
     cols = tmp["columns"]
     sub = {c: tmp["data"][c][rows] for c in cols}
+    camera = (extra or {}).get('camera_calibration')
+    if camera:
+        source = camera['map']
+        for key, value in (('darkExposureMs', source.get('exposure_ms')), ('movieExposureMs', camera['acquisition'].get('exposure_ms')),
+                           ('cameraGainElectronsPerADU', source.get('gain_electrons_per_adu'))):
+            if value is not None:
+                sub[key] = np.full(rows.size, value)
+        if source.get('gain_status', '').startswith('estimate'):
+            sub['cameraGainEstimated'] = np.ones(rows.size)
+        if camera.get('conflicts'):
+            sub['cameraCalibrationConflict'] = np.ones(rows.size)
+        cols = list(sub)
+    if "speedWhileMoving" in sub or "dTrack" in sub:
+        timing = loc.get("motion_timing") or {"time_unit": None, "frame_interval_ms": None, "interval_source": None}
+        extra = {**(extra or {}), "motion_timing": timing}
+        period = {"s": "PerSecond", "frame": "PerFrame"}.get(timing["time_unit"])
+        for key, metric in (("speedWhileMoving", "Um"), ("dTrack", "Um2")):
+            if key in sub:
+                suffix = metric + period if period else "TimeUnitUnknown"
+                sub[key + suffix] = sub[key]
+        for label, dt, source in (("motionFrameInterval", timing["frame_interval_ms"], timing["interval_source"]),
+                                  ("cameraFrameInterval", timing.get("camera_interval_ms"), timing.get("camera_interval_source"))):
+            if dt is None:
+                continue
+            sub[label + "Ms"] = np.full(rows.size, dt)
+            source = source or ""
+            estimated = 1 if source.startswith("estimated") else 0 if source.startswith("measured") else np.nan
+            sub[label + "Estimated"] = np.full(rows.size, estimated)
+        cols = list(sub)
     # sort by track, then frame for convenience
     if rows.size:
         order = np.lexsort((sub["frame_number"], sub["track_number"]))
         sub = {c: v[order] for c, v in sub.items()}
-    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(cols)
-        for i in range(rows.size):
-            w.writerow([_fmt(sub[c][i]) for c in cols])
     mat = {c: sub[c].reshape(-1, 1) for c in cols}
     mat["columns"] = np.array(cols, dtype=object).reshape(1, -1)
     mat["source_file"] = Path(loc["path"]).name
@@ -434,7 +651,13 @@ def write_export(loc: dict, rows, out_dir: Path, movie: str, label: str,
     mat["pixel_size_um"] = pixel_size_um or PIXEL_SIZE_UM
     if extra:
         mat["export_info_json"] = json.dumps(extra)
-    scipy.io.savemat(str(mat_path), mat, do_compression=True)
+    with staged_export(out_dir) as stage:
+        with (stage / csv_path.name).open("w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(cols)
+            for i in range(rows.size):
+                w.writerow([_fmt(sub[c][i]) for c in cols])
+        scipy.io.savemat(str(stage / mat_path.name), mat, do_compression=True)
     return {"csv": str(csv_path), "mat": str(mat_path), "stem": stem, "rows": int(rows.size),
             "tracks": int(np.unique(sub["track_number"]).size) if rows.size else 0}
 
@@ -443,61 +666,90 @@ FIELD_VARS = ("ux", "uy", "uz", "areal_strain_pct", "shear_strain_pct", "tilt_de
 
 
 def write_field_export(body: dict, out_dir: Path, timestamp: str | None = None) -> dict:
-    """Deformation field on the warped median plane, all frames -> CSV (long), MAT and a VTK series.
-
-    body: movie, label, info (dict), xs (nx), ys (ny), z0 (ny x nx reference heights, µm),
-    frames (list), and per variable in FIELD_VARS a list over frames of ny x nx arrays (µm, %, °).
-    """
+    """Export the modeled displacement field and, when supplied, its sampled-bead support."""
     import scipy.io
+
     movie = safe_label(body.get("movie", "movie"), "movie")
     xs, ys = np.asarray(body["xs"], float), np.asarray(body["ys"], float)
+    if any(axis.ndim != 1 or not axis.size or not np.isfinite(axis).all() for axis in (xs, ys)):
+        raise ValueError("field export: grid axes must be nonempty, finite one-dimensional arrays")
     z0 = np.asarray(body["z0"], float)
-    frames = np.asarray(body["frames"], int)
-    nx, ny, nf = xs.size, ys.size, frames.size
-    if z0.shape != (ny, nx) or nf == 0:
-        raise ValueError("field export: inconsistent grid")
-    F = {}
-    for v in FIELD_VARS:
-        a = np.asarray(body[v], float)
-        if a.shape != (nf, ny, nx):
-            raise ValueError(f"field export: {v} has shape {a.shape}, expected {(nf, ny, nx)}")
-        F[v] = a
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ts = timestamp or _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    nx, ny = xs.size, ys.size
+    if z0.shape != (ny, nx) or not np.isfinite(z0).all():
+        raise ValueError("field export: invalid reference grid")
+    frames = np.asarray(body["frames"], float)
+    if (frames.ndim != 1 or not frames.size or not np.isfinite(frames).all() or
+            np.any((frames < 1) | (frames != np.floor(frames)) | (frames > 2**53 - 1)) or
+            np.unique(frames).size != frames.size):
+        raise ValueError("field export: frame numbers must be distinct positive integers")
+    frames = frames.astype(np.int64)
+    fields = {}
+    names = (*FIELD_VARS, "kernel_density") if "kernel_density" in body else FIELD_VARS
+    for name in names:
+        values = np.asarray(body[name], float)
+        if values.shape != (frames.size, ny, nx) or np.isinf(values).any():
+            raise ValueError(f"field export: invalid {name} array, expected {(frames.size, ny, nx)}")
+        fields[name] = values
+    info = body.get("info", {})
+    if not isinstance(info, dict):
+        raise ValueError("field export: info must be an object")
+    valid = np.isfinite(fields["ux"]) & np.isfinite(fields["uy"]) & np.isfinite(fields["uz"])
+    if "kernel_density" in fields:
+        density = fields["kernel_density"]
+        threshold = info.get("support_threshold")
+        if (not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold < 0 or
+                np.any(density < 0)):
+            raise ValueError("field export: kernel density and support threshold must be nonnegative")
+        fields["supported"] = (valid & (density >= threshold)).astype(np.uint8)
+    metadata = json.dumps(info, allow_nan=False)
+    ts = timestamp or export_stamp()
     stem = f"{ts}_{movie}_{safe_label(body.get('label', 'deformation'))}"
+    csv_name, mat_name, vtk_name = f"{stem}.csv", f"{stem}.mat", f"{stem}_vtk"
     X, Y = np.meshgrid(xs, ys)
-    # CSV, one row per frame and grid node
-    csv_path = out_dir / f"{stem}.csv"
-    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(["frame_number", "x_um", "y_um", "z0_um", *[f"{v}_um" if v.startswith("u") else v for v in FIELD_VARS]])
-        for k, f in enumerate(frames):
-            cols = [F[v][k].ravel() for v in FIELD_VARS]
-            for i, (x, y, z) in enumerate(zip(X.ravel(), Y.ravel(), z0.ravel())):
-                w.writerow([int(f), f"{x:.3f}", f"{y:.3f}", f"{z:.3f}", *[f"{c[i]:.5g}" for c in cols]])
-    # MAT: arrays frames x ny x nx
-    mat_path = out_dir / f"{stem}.mat"
-    scipy.io.savemat(str(mat_path), {"x_um": xs.reshape(1, -1), "y_um": ys.reshape(-1, 1), "z0_um": z0,
-                                     "frame_number": frames.reshape(-1, 1), **F,
-                                     "info_json": json.dumps(body.get("info", {}))}, do_compression=True)
-    # VTK: one legacy structured grid per frame (the plane moved by the field); ParaView opens the
-    # numbered files as a time series
-    vtk_dir = out_dir / f"{stem}_vtk"
-    vtk_dir.mkdir(exist_ok=True)
-    for k, f in enumerate(frames):
-        px, py, pz = X + F["ux"][k], Y + F["uy"][k], z0 + F["uz"][k]
-        lines = ["# vtk DataFile Version 3.0", f"{movie} deformation frame {int(f)}", "ASCII", "DATASET STRUCTURED_GRID",
-                 f"DIMENSIONS {nx} {ny} 1", f"POINTS {nx * ny} float"]
-        lines += [f"{a:.4f} {b:.4f} {c:.4f}" for a, b, c in zip(px.ravel(), py.ravel(), pz.ravel())]
-        lines.append(f"POINT_DATA {nx * ny}")
-        lines.append("VECTORS displacement_um float")
-        lines += [f"{a:.5g} {b:.5g} {c:.5g}" for a, b, c in zip(F["ux"][k].ravel(), F["uy"][k].ravel(), F["uz"][k].ravel())]
-        for v in FIELD_VARS[3:]:
-            lines += [f"SCALARS {v} float 1", "LOOKUP_TABLE default"] + [f"{a:.5g}" for a in F[v][k].ravel()]
-        (vtk_dir / f"plane_{int(f):04d}.vtk").write_text("\n".join(lines) + "\n", encoding="ascii")
-    (out_dir / f"{stem}_info.json").write_text(json.dumps(body.get("info", {}), indent=1), encoding="utf-8")
-    return {"csv": str(csv_path), "mat": str(mat_path), "vtk_dir": str(vtk_dir), "frames": int(nf),
-            "csv_url": "/api/exports/" + csv_path.name, "mat_url": "/api/exports/" + mat_path.name}
+    with staged_export(out_dir) as stage:
+        with (stage / csv_name).open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["frame_number", "x_um", "y_um", "z0_um",
+                             *(f"{key}_um" if key in ("ux", "uy", "uz") else key for key in fields)])
+            for k, frame in enumerate(frames):
+                columns = [values[k].ravel() for values in fields.values()]
+                writer.writerows((frame, *row) for row in zip(X.ravel(), Y.ravel(), z0.ravel(), *columns))
+        scipy.io.savemat(str(stage / mat_name), {"x_um": xs.reshape(1, -1), "y_um": ys.reshape(-1, 1),
+                         "z0_um": z0, "frame_number": frames.reshape(-1, 1), **fields, "info_json": metadata},
+                         do_compression=True)
+        vtk_dir = stage / vtk_name
+        vtk_dir.mkdir()
+        for k, frame in enumerate(frames):
+            visible = fields["supported"][k].astype(bool) if "supported" in fields else valid[k]
+            _write_vtk_frame(vtk_dir / f"plane_{frame:04d}.vtk", movie, frame, X, Y, z0,
+                             {key: v[k] for key, v in fields.items()}, valid[k], visible)
+        (stage / f"{stem}_info.json").write_text(json.dumps(info, indent=1, allow_nan=False), encoding="utf-8")
+    return {"csv": str(out_dir / csv_name), "mat": str(out_dir / mat_name), "vtk_dir": str(out_dir / vtk_name),
+            "frames": int(frames.size), "csv_url": "/api/exports/" + csv_name, "mat_url": "/api/exports/" + mat_name}
+
+
+def _write_vtk_frame(path, movie, frame, X, Y, z0, fields, valid, visible):
+    """Keep mesh coordinates finite and mark unsupported nodes with VTK's hidden-point bit."""
+    ny, nx = z0.shape
+    base = np.stack((X, Y, z0), axis=-1)
+    displacement = np.stack([fields[k] for k in ("ux", "uy", "uz")], axis=-1)
+    moved = base + np.where(valid[:, :, None], displacement, 0)
+    extras = {k: v for k, v in fields.items() if k not in ("ux", "uy", "uz", "areal_strain_pct")}
+    if not visible.all():
+        extras["vtkGhostType"] = np.where(visible, 0, 2).astype(np.uint8)  # vtkDataSetAttributes.HIDDENPOINT
+    with path.open("w", encoding="ascii", newline="\n") as fh:
+        fh.write(f"# vtk DataFile Version 3.0\n{movie} deformation frame {frame}\nASCII\n"
+                 f"DATASET STRUCTURED_GRID\nDIMENSIONS {nx} {ny} 1\nPOINTS {nx*ny} float\n")
+        np.savetxt(fh, moved.reshape(-1, 3), fmt="%.9g")
+        fh.write(f"POINT_DATA {nx*ny}\nVECTORS displacement_um float\n")
+        np.savetxt(fh, displacement.reshape(-1, 3), fmt="%.9g")
+        fh.write("SCALARS areal_strain_pct float 1\nLOOKUP_TABLE default\n")
+        np.savetxt(fh, fields["areal_strain_pct"], fmt="%.9g")
+        fh.write(f"FIELD FieldData {len(extras)}\n")
+        for name, values in extras.items():
+            integer = values.dtype == np.uint8
+            fh.write(f"{name} 1 {nx*ny} {'unsigned_char' if integer else 'float'}\n")
+            np.savetxt(fh, values, fmt="%d" if integer else "%.9g")
 
 
 def write_animation(body: dict, out_dir: Path, timestamp: str | None = None) -> dict:
@@ -507,7 +759,7 @@ def write_animation(body: dict, out_dir: Path, timestamp: str | None = None) -> 
     movie = safe_label(body.get("movie", "movie"), "movie")
     kind = body.get("kind")
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts = timestamp or _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = timestamp or export_stamp()
     stem = f"{ts}_{movie}_{safe_label(body.get('label', 'deformation'))}"
     b64 = lambda s: base64.b64decode(s.split(",", 1)[1] if s.startswith("data:") else s)
     if kind in ("mp4", "webm"):
@@ -558,13 +810,18 @@ class LRU:
             while len(self.d) > self.maxsize:
                 self.d.popitem(last=False)
 
+    def discard(self, k):
+        with self.lock:
+            self.d.pop(k, None)
+
 
 class Movie:
     def __init__(self, name: str, path: Path):
         self.name, self.path = name, Path(path)
         self._mm = None
+        self._version = None
         self._stats = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def available(self) -> bool:
@@ -573,47 +830,82 @@ class Movie:
     @property
     def mm(self):
         with self._lock:
-            if self._mm is None:
-                import tifffile
+            version = file_version(self.path)
+            if self._version != version:
                 try:
-                    self._mm = tifffile.memmap(str(self.path), mode="r")
-                except Exception:  # non-contiguous TIFF: fall back to page reads
-                    self._mm = _PagedTiff(self.path)
+                    self._mm = open_stack(self.path)
+                except ValueError as e:
+                    raise HttpError(422, str(e)) from e
+                self._version, self._stats = version, None
             return self._mm
 
     def frame(self, i: int) -> np.ndarray:
         return np.asarray(self.mm[i])
 
     def info(self, pixel_size_um: float | None = None) -> dict:
-        mm = self.mm
-        shape = tuple(int(s) for s in mm.shape)
-        if len(shape) == 2:
-            shape = (1,) + shape
-        if self._stats is None:
-            mid = self.frame(shape[0] // 2).astype(np.float32)
-            p = np.percentile(mid, [0.1, 1, 50, 99, 99.9, 99.99])
-            self._stats = {"p0_1": float(p[0]), "p1": float(p[1]), "p50": float(p[2]),
-                           "p99": float(p[3]), "p99_9": float(p[4]), "p99_99": float(p[5]),
-                           "max": float(mid.max()), "min": float(mid.min())}
-        s = self._stats
-        return {"name": self.name, "path": str(self.path), "frames": shape[0],
-                "height": shape[1], "width": shape[2], "dtype": str(mm.dtype),
+        return self.snapshot(pixel_size_um)[1]
+
+    def snapshot(self, pixel_size_um: float | None = None):
+        """Keep the pixel reader and its display settings from the same file version."""
+        with self._lock:
+            mm = self.mm
+            frames, height, width = mm.shape
+            if self._stats is None:
+                mid = mm[frames // 2].astype(np.float32)
+                p = np.percentile(mid, [0.1, 1, 50, 99, 99.9, 99.99])
+                self._stats = {"p0_1": float(p[0]), "p1": float(p[1]), "p50": float(p[2]),
+                               "p99": float(p[3]), "p99_9": float(p[4]), "p99_99": float(p[5]),
+                               "max": float(mid.max()), "min": float(mid.min())}
+            s, version = self._stats, self._version
+        info = {"name": self.name, "path": str(self.path), "frames": frames, "image_available": True,
+                "height": height, "width": width, "dtype": str(mm.dtype),
+                "source_version": ":".join(map(str, version)),
                 "pixel_size_um": pixel_size_um or PIXEL_SIZE_UM, "stats": s,
                 "default_vmin": s["p1"], "default_vmax": s["p99_9"], "default_gamma": 1.0}
+        return mm, info
 
 
-class _PagedTiff:
-    def __init__(self, path):
-        import tifffile
-        self.tf = tifffile.TiffFile(str(path))
-        p0 = self.tf.pages[0]
-        self.shape = (len(self.tf.pages),) + tuple(p0.shape)
-        self.dtype = p0.dtype
-        self.lock = threading.Lock()
+def saved_view_info(state, movie, entry, pixel_size):
+    """Display saved tracks when the TIFF is offline, preferring its recorded dimensions."""
+    shape = entry.get('shape') if isinstance(entry, dict) else None
+    if (isinstance(shape, (tuple, list)) and len(shape) >= 2
+            and all(type(v) is int and v > 0 for v in shape) and frame_count_from_info(entry)):
+        frames = frame_count_from_info(entry)
+        height, width = shape[-2:]
+        extent_source = 'recorded movie shape'
+    else:
+        tables = [table['data'] for table in (state.loc(movie.name), state.rejected(movie.name)) if table]
+        drift = state.drift(movie.name)
 
-    def __getitem__(self, i):
-        with self.lock:
-            return self.tf.pages[int(i)].asarray()
+        def maximum(arrays):
+            return max((float(np.max(a, where=np.isfinite(a), initial=0)) for a in arrays), default=0)
+
+        def columns(*names):
+            return [table[name] for table in tables for name in names if name in table]
+
+        frames = max(1, int(maximum(columns('frame_number') + ([drift['frame_number']] if drift else []))))
+        width = max(1, int(np.ceil(maximum(columns('x1', 'x2', 'xMean')))) + 1)
+        height = max(1, int(np.ceil(maximum(columns('y1', 'y2', 'yMean')))) + 1)
+        extent_source = 'extent of saved detections'
+    return dict(name=movie.name, path=str(movie.path), frames=frames, height=height, width=width,
+                image_available=False, extent_source=extent_source, source_version=None, dtype=None,
+                pixel_size_um=pixel_size, stats=None, default_vmin=None, default_vmax=None, default_gamma=1.0)
+
+
+def _bin_axis(frame, factor, axis):
+    """Average uniformly spaced bins over the original pixel extent, including fractional edges."""
+    values = np.moveaxis(frame, axis, -1)
+    length = values.shape[-1]
+    count = (length + factor - 1) // factor
+    starts, remainder = np.divmod(np.arange(count) * length, count)
+    sums = np.add.reduceat(values, starts, axis=-1, dtype=np.float64)
+    # reduceat assigns an entire boundary pixel to the bin on its right. Share the
+    # appropriate fraction with the left bin when the boundary cuts through a pixel.
+    left = np.flatnonzero(remainder[1:])
+    shared = values[..., starts[left + 1]] * (remainder[left + 1] / count)
+    sums[..., left] += shared
+    sums[..., left + 1] -= shared
+    return np.moveaxis((sums * (count / length)).astype(np.float32), -1, axis)
 
 
 def render_frame(frame: np.ndarray, vmin: float, vmax: float, gamma: float,
@@ -634,8 +926,10 @@ def render_frame(frame: np.ndarray, vmin: float, vmax: float, gamma: float,
                           cval=float(cval), prefilter=False)
     if binning > 1:
         h, w = f.shape
-        h2, w2 = h // binning, w // binning
-        f = f[:h2 * binning, :w2 * binning].reshape(h2, binning, w2, binning).mean(axis=(1, 3))
+        if h % binning == 0 and w % binning == 0:
+            f = f.reshape(h // binning, binning, w // binning, binning).mean(axis=(1, 3))
+        else:
+            f = _bin_axis(_bin_axis(f, binning, 1), binning, 0)
     span = max(float(vmax) - float(vmin), 1e-6)
     x = np.clip((f - float(vmin)) / span, 0.0, 1.0)
     if abs(gamma - 1.0) > 1e-6:
@@ -658,18 +952,16 @@ class State:
         self._pool = None
         self._pool_lock = threading.Lock()
         self.motion_jobs = {}             # (results, movie) -> on-demand motion analysis job
-        self.switch(results, movies, run_id, pixel_size_um)
-
-    def switch(self, results: Path, movies: dict, run_id: str | None = None, pixel_size_um: float | None = None):
-        """Point the explorer at another results folder: new movies, empty caches, no re-tracking."""
-        with self._loc_lock:
-            self.pixel_size_um = pixel_size_um or DEFAULT_PIXEL_SIZE_UM
-            self.results = Path(results)
-            self.run_id = run_id or str(self.results)
-            self.movies = {k: Movie(k, v) for k, v in movies.items()}
-            self.frame_cache = LRU(400)
-            self._loc_cache = {}
-            self.retracks = {}            # movie -> {track_number, short, summary, loc_path, loc_mtime}
+        self._motion_lock = threading.Lock()
+        self.pixel_size_um = pixel_size_um or DEFAULT_PIXEL_SIZE_UM
+        self.results = Path(results)
+        self.run_info_version = None
+        self.include_added_movies = False
+        self.run_id = run_id or str(self.results)
+        self.movies = {k: Movie(k, v) for k, v in movies.items()}
+        self.frame_cache = LRU(400)
+        self._loc_cache = {}
+        self.retracks = LRU(16)  # (movie, re-tracking request id) -> track assignments
 
     def _run_worker(self, fn_name: str, *args, timeout: float = 600):
         """Run retrack_worker.<fn_name>(*args) in a persistent child process."""
@@ -689,46 +981,64 @@ class State:
                 if attempt:
                     raise
 
-    def tracking_defaults(self) -> dict:
-        return self._run_worker("defaults", timeout=120)
+    def tracking_defaults(self, movie=None) -> dict:
+        settings = saved_movie_settings(self.results, movie)[0] if movie is not None else {}
+        return self._run_worker("defaults", settings, timeout=120)
 
-    def retrack(self, movie: str, params: dict) -> dict:
+    def retrack(self, movie: str, params: dict, retrack_id: str | None = None) -> dict:
         loc = self.loc(movie)
         if loc is None:
             raise KeyError(f"no localizations for {movie}")
+        if "localization_version" in params and params["localization_version"] != loc.get("table_version"):
+            raise HttpError(409, "The localization table changed. Reload the movie before re-tracking.")
         cols = {c: loc["data"][c] for c in ("x1", "x2", "xMean", "y1", "y2", "yMean", "angleDegrees",
-                                             "zMicrons", "frame_number") if c in loc["data"]}
-        res = self._run_worker("run", cols, params)
-        self.retracks[movie] = {**res, "loc_path": loc["path"], "loc_mtime": loc["mtime"]}
+                                             "zMicrons", "zPrecisionUm", "frame_number") if c in loc["data"]}
+        source = self.movies.get(movie)
+        info = read_json_retry(self.results/"run_info.json") or {}
+        entries = info.get('movies')
+        nframes = (int(source.mm.shape[0]) if source is not None and source.available else
+                   frame_count_from_info(entries.get(movie) if isinstance(entries, dict) else None))
+        settings, _ = saved_movie_settings(self.results, movie, info)
+        res = self._run_worker("run", cols, params, nframes, settings)
+        self.retracks.put((movie, retrack_id), {**res, "loc_path": loc["path"], "loc_version": loc["source_version"]})
         return res
 
-    def current_retrack(self, movie: str):
-        r = self.retracks.get(movie)
-        loc = self.loc(movie)
-        if r is None or loc is None or r["loc_path"] != loc["path"] or r["loc_mtime"] != loc["mtime"]:
+    def current_retrack(self, movie: str, retrack_id: str | None = None, loc=None):
+        if retrack_id is not None and not isinstance(retrack_id, str):
+            raise ValueError("invalid re-tracking id")
+        r = self.retracks.get((movie, retrack_id))
+        if loc is None:
+            loc = self.loc(movie)
+        if r is None or loc is None or r["loc_path"] != loc["path"] or r["loc_version"] != loc["source_version"]:
             return None
         return r
 
-    def _cached(self, key, path: Path | None, loader):
+    def _cached(self, key, path: Path | None, loader, dependencies=None):
         if path is None:
             return None
-        mt = path.stat().st_mtime
         with self._loc_lock:
-            c = self._loc_cache.get(key)
-            if c and c["mtime"] == mt and c["path"] == str(path):
-                return c
-            obj = loader(path)
-            obj["mtime"] = mt
-            obj["path"] = str(path)
-            self._loc_cache[key] = obj
-            return obj
+            for _ in range(2):
+                version = file_version(path)
+                c = self._loc_cache.get(key)
+                if c and c["source_version"] == version and c["path"] == str(path) and c["dependencies"] == dependencies:
+                    return c
+                identity = json.dumps((key, str(path), version, dependencies), sort_keys=True).encode()
+                token = hashlib.sha256(identity).hexdigest()
+                obj = loader(path, token)
+                if file_version(path) == version:
+                    obj.update(source_version=version, table_version=token, dependencies=dependencies, path=str(path))
+                    self._loc_cache[key] = obj
+                    return obj
+            raise HttpError(409, "The data changed while loading. Reload the movie.")
 
     @staticmethod
-    def _load_loc(path, motion=None, flip_z=False):
+    def _load_loc(path, token, motion=None, flip_z=False, timing=None):
         loc = load_localizations(path)
+        loc["table_version"] = token
         if motion is not None:
             try:
                 attach_motion(loc, *motion)
+                loc["motion_timing"] = timing
             except Exception as e:   # a broken motion file must not hide the localizations
                 print(f"motion results not attached: {e}", file=sys.stderr)
         if flip_z:                    # result folder from before z was reported as height (see z_is_stack)
@@ -739,53 +1049,94 @@ class State:
         loc["json"] = localizations_to_json(loc)
         return loc
 
+    def results_listed(self, movie):
+        manifest = self.results/'run_info.json'
+        info = read_json_retry(manifest)
+        if info is None and manifest.is_file():
+            raise HttpError(409, 'The run information could not be read. Reload the completed run.')
+        try:
+            names = declared_movies(info)
+        except ValueError as exc:
+            raise HttpError(409, f'Invalid run information: {exc}') from exc
+        if names is not None and movie not in names:
+            return False
+        if localization_pending(info, movie):
+            raise HttpError(409, 'This movie has an unfinished localization run. Finish or rerun the analysis before opening its results.')
+        return True
+
     def loc(self, movie: str) -> dict | None:
-        # the motion results (when current) are part of the table: key the cache on their state
-        files = motion_files(self.results, movie) if motion_state(self.results, movie) == "current" else None
-        sig = tuple(f.stat().st_mtime for f in files) if files else None
+        if not self.results_listed(movie):
+            return None
         flip = z_is_stack(self.results)
-        return self._cached(("loc", movie, sig, flip), find_localization_file(self.results, movie),
-                            lambda p: self._load_loc(p, (self.results, movie) if files else None, flip))
+        key = ("loc", movie, flip)
+        path = find_localization_file(self.results, movie)
+        for _ in range(2):
+            snapshot = motion_snapshot(self.results, movie)
+            state, versions, timing = snapshot
+            if state != "current":
+                break
+            loc = self._cached(key, path, lambda p, token: self._load_loc(p, token, (self.results, movie), flip, timing),
+                               (versions, timing))
+            if snapshot == motion_snapshot(self.results, movie):
+                return loc
+        return self._cached(key, path, lambda p, token: self._load_loc(p, token, None, flip))
 
     # on-demand motion analysis (older runs): track_analysis.py in a separate process
     def motion_job(self, movie: str) -> dict:
-        return dict(self.motion_jobs.get((str(self.results), movie), {"state": "none"}))
+        with self._motion_lock:
+            return dict(self.motion_jobs.get((str(self.results), movie), {"state": "none"}))
 
     def start_motion(self, movie: str, frame_interval_ms=None, stages=None) -> dict:
         key = (str(self.results), movie)
-        job = self.motion_jobs.get(key)
-        if job and job.get("state") == "running":
-            return dict(job)
         cmd = [sys.executable, str(PIPELINE_DIR / "track_analysis.py"), str(self.results), "--movie", movie]
         if frame_interval_ms:
             cmd += ["--frame-interval", repr(float(frame_interval_ms))]
         if stages:
             cmd += ["--stages", stages]
-        job = {"state": "running", "started": time.time(), "message": "analysing motion (about 10–40 seconds)"}
-        self.motion_jobs[key] = job
+        with self._motion_lock:
+            job = self.motion_jobs.get(key)
+            if job and job["state"] == "running":
+                if (job["frame_interval_ms"], job["stages"]) != (frame_interval_ms, stages):
+                    raise HttpError(409, "motion analysis is running with different settings; wait for it to finish")
+                return dict(job)
+            job = {"state": "running", "started": time.time(), "frame_interval_ms": frame_interval_ms,
+                   "stages": stages, "message": "analysing motion (about 10–40 seconds)"}
+            self.motion_jobs[key] = job
 
         def run():
             try:
                 cp = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, cwd=str(PIPELINE_DIR),
                                     creationflags=_NO_WINDOW)
-                if cp.returncode == 0:
-                    job.update(state="done", message=(cp.stdout.strip().splitlines() or ["done"])[-1])
-                else:
-                    job.update(state="error", message=" | ".join((cp.stderr or cp.stdout).strip().splitlines()[-3:]))
+                state = "done" if cp.returncode == 0 else "error"
+                if cp.returncode == MOTION_NO_ELIGIBLE_TRACKS and motion_state(self.results, movie) == "skipped":
+                    state = "skipped"
+                message = ((cp.stdout.strip().splitlines() or ["done"])[-1] if cp.returncode == 0 else
+                           " | ".join((cp.stderr or cp.stdout).strip().splitlines()[-3:]))
             except Exception as e:
-                job.update(state="error", message=str(e))
-        threading.Thread(target=run, daemon=True).start()
-        return dict(job)
+                state, message = "error", str(e)
+            with self._motion_lock:
+                job.update(state=state, message=message)
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            with self._motion_lock:
+                job.update(state="error", message=str(exc))
+            raise
+        return self.motion_job(movie)
 
     def rejected(self, movie: str) -> dict | None:
+        if not self.results_listed(movie):
+            return None
         flip = z_is_stack(self.results)
         return self._cached(("rej", movie, flip), find_rejected_file(self.results, movie),
-                            lambda p: self._load_loc(p, None, flip))
+                            lambda p, token: self._load_loc(p, token, None, flip))
 
     def drift(self, movie: str) -> dict | None:
+        if not self.results_listed(movie):
+            return None
         flip = z_is_stack(self.results)
 
-        def _load(p):
+        def _load(p, token):
             d = load_drift(p)
             if flip:
                 for c in ("dz", "dzRaw"):
@@ -795,7 +1146,7 @@ class State:
                                     "dx": np.round(d["dx"], 4).tolist(), "dy": np.round(d["dy"], 4).tolist(),
                                     "dz": np.round(d["dz"], 4).tolist(),
                                     **({"dzRaw": np.round(d["dzRaw"], 4).tolist()} if "dzRaw" in d else {}),
-                                    "source": Path(p).name},
+                                    "source": Path(p).name, "table_version": token},
                                    separators=(",", ":")).encode()
             d["map"] = {int(f): (float(x), float(y)) for f, x, y in zip(d["frame_number"], d["dx"], d["dy"])}
             return d
@@ -838,20 +1189,17 @@ def read_json_retry(path: Path, tries: int = 4):
     return None
 
 
-def write_json_atomic(path: Path, obj: dict):
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=1), encoding="utf-8")
-    for i in range(10):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:  # Windows: reader holds the file for a moment
-            time.sleep(0.05 * (i + 1))
-    os.replace(tmp, path)
-
-
-def _loc_movie_names(d: Path) -> list:
+def _loc_movie_names(d: Path, info=None) -> list:
+    if info is None and (d/'run_info.json').is_file():
+        info = read_json_retry(d/'run_info.json')
+        if info is None:
+            return []
+    try:
+        declared = declared_movies(info)
+    except ValueError:
+        return []
+    if declared is not None:
+        return [name for name in declared if not localization_pending(info, name) and find_localization_file(d, name)]
     names = []
     for suffix in ("_localizations.csv", "_payload.csv"):
         for p in sorted(d.glob("*" + suffix)):
@@ -866,23 +1214,33 @@ def has_results(d: Path) -> bool:
     return (d / "run_info.json").is_file() or bool(_loc_movie_names(d))
 
 
+PREVIOUS_RUN_ROOTS = frozenset()
+INITIAL_RESULTS = None
+
+
 def run_id_for(path: Path, base: Path | None = None, runs_dir: Path | None = None) -> str:
-    """'runs/<name>' for folders in the runs dir, '<name>' for base/results*, else the absolute path."""
+    """Keep a saved run bound to its directory when the user changes the results folder."""
     base = Path(base or PIPELINE_DIR).resolve()
     runs_dir = Path(runs_dir or RUNS_DIR).resolve()
     p = Path(path).resolve()
     if p.parent == runs_dir:
-        return "runs/" + p.name
+        return str(p)
     if p.parent == base and p.name.startswith("results"):
         return p.name
     return str(p)
 
 
 def resolve_run_id(run_id: str, base: Path | None = None, runs_dir: Path | None = None) -> Path:
-    """Inverse of run_id_for; rejects anything outside the runs dir / base/results*."""
+    """Resolve a configured run or an older runs/<name> alias for the current results folder."""
     base = Path(base or PIPELINE_DIR)
     runs_dir = Path(runs_dir or RUNS_DIR)
     rid = str(run_id or "").replace("\\", "/")
+    if Path(rid).is_absolute():
+        p = Path(rid).resolve()
+        roots = PREVIOUS_RUN_ROOTS | {runs_dir.resolve()}
+        if (p.parent in roots or p == INITIAL_RESULTS or (p.parent == base.resolve() and p.name.startswith("results"))) and p.is_dir():
+            return p
+        raise HttpError(404, f"unknown run {run_id!r}")
     if rid.startswith("runs/"):
         name = rid[5:]
         p = runs_dir / name
@@ -896,12 +1254,35 @@ def resolve_run_id(run_id: str, base: Path | None = None, runs_dir: Path | None 
     return p
 
 
+def run_pixel_size(info):
+    value = info.get('pixel_size_um') if isinstance(info, dict) else None
+    if value is None:
+        return None
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        value = float(value)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('Invalid pixel size in run_info.json') from None
+    return value
+
+
 def run_entry(run_id: str, d: Path) -> dict:
     d = Path(d)
     info = read_json_retry(d / "run_info.json") if (d / "run_info.json").is_file() else None
     status = read_json_retry(d / "status.json") if (d / "status.json").is_file() else None
-    loc_names = _loc_movie_names(d)
-    movies = list((info or {}).get("movies", {}).keys()) or loc_names
+    try:
+        if info is None and (d/'run_info.json').is_file():
+            raise ValueError('Could not read run_info.json')
+        declared = declared_movies(info)
+        pixel = run_pixel_size(info)
+        loc_names = _loc_movie_names(d, info)
+        movies = list(declared) if declared is not None else loc_names
+        problem = None
+    except ValueError as exc:
+        movies, loc_names, pixel, problem = [], [], None, str(exc)
     if (d / "run_info.json").is_file():
         mtime = (d / "run_info.json").stat().st_mtime
     elif (d / "status.json").is_file():
@@ -910,10 +1291,17 @@ def run_entry(run_id: str, d: Path) -> dict:
         mtime = max(p.stat().st_mtime for p in d.glob("*.csv"))
     else:
         mtime = d.stat().st_mtime
+    converting = (d/COORDINATE_PENDING).is_dir()
+    state = status.get('state') if isinstance(status, dict) else None
+    if converting:
+        state = 'converting'
+    if problem:
+        state = 'invalid'
     return {"id": run_id, "label": d.name, "path": str(d), "mtime": mtime,
             "date": _dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
-            "movies": movies, "pixel_size_um": (info or {}).get("pixel_size_um"),
-            "state": (status or {}).get("state"), "complete": bool(loc_names)}
+            "movies": movies, "pixel_size_um": pixel, "state": state,
+            "metadata_error": problem,
+            "complete": bool(movies) and len(loc_names) == len(movies) and not converting}
 
 
 def list_runs(base: Path | None = None, runs_dir: Path | None = None) -> list:
@@ -924,10 +1312,11 @@ def list_runs(base: Path | None = None, runs_dir: Path | None = None) -> list:
     if runs_dir.is_dir():
         for d in runs_dir.iterdir():
             if d.is_dir():
-                out.append(run_entry("runs/" + d.name, d))
-    for d in base.glob("results*"):
-        if d.is_dir() and has_results(d):
-            out.append(run_entry(d.name, d))
+                out.append(run_entry(run_id_for(d, base, runs_dir), d))
+    if base.resolve() != runs_dir.resolve():
+        for d in base.glob("results*"):
+            if d.is_dir() and has_results(d):
+                out.append(run_entry(d.name, d))
     out.sort(key=lambda r: r["mtime"], reverse=True)
     return out
 
@@ -938,12 +1327,12 @@ def newest_complete_run(runs_dir: Path | None = None) -> Path | None:
         return None
     best = None
     for d in runs_dir.iterdir():
-        if not (d.is_dir() and (d / "run_info.json").is_file() and _loc_movie_names(d)):
+        if not (d.is_dir() and has_results(d)):
             continue
-        st = read_json_retry(d / "status.json") if (d / "status.json").is_file() else None
-        if st and st.get("state") not in (None, "done"):
+        entry = run_entry(run_id_for(d, runs_dir=runs_dir), d)
+        if not entry["complete"] or entry["state"] not in (None, "done"):
             continue
-        mt = (d / "run_info.json").stat().st_mtime
+        mt = entry["mtime"]
         if best is None or mt > best[0]:
             best = (mt, d)
     return best[1] if best else None
@@ -955,8 +1344,8 @@ def run_movies(results: Path, overrides: dict | None = None, add_new: bool = Fal
     try:
         run_m, pixel = movies_from_run_info(Path(results))
     except (ValueError, OSError):
-        run_m, pixel = None, None
-    movies = dict(run_m) if run_m else {n: Path(results) / f"{n}.tif" for n in _loc_movie_names(Path(results))}
+        return {}, DEFAULT_PIXEL_SIZE_UM
+    movies = dict(run_m) if run_m is not None else {n: Path(results) / f"{n}.tif" for n in _loc_movie_names(Path(results))}
     for k, v in (overrides or {}).items():
         if add_new or k in movies:
             movies[k] = Path(v)
@@ -1022,7 +1411,7 @@ _DIALOG_LOCK = threading.Lock()
 
 def choose_folder(which: str) -> dict:
     """Open a folder dialog on this computer (the server runs here) and save the choice."""
-    global RUNS_DIR
+    global RUNS_DIR, PREVIOUS_RUN_ROOTS
     if which not in ("data", "results"):
         raise HttpError(400, "which must be 'data' or 'results'")
     if which == "results" and JOBS.running() is not None:
@@ -1040,14 +1429,19 @@ def choose_folder(which: str) -> dict:
     if which == "data":
         user_settings.save(data_dir=p)
     else:
-        p.mkdir(parents=True, exist_ok=True)
-        user_settings.save(results_dir=p)
-        RUNS_DIR = p.resolve()
-        JOBS.runs_dir = RUNS_DIR
+        with JOBS.lock:
+            if JOBS.running() is not None:
+                raise HttpError(409, "an analysis started while the dialog was open; change the results folder when it finishes")
+            p.mkdir(parents=True, exist_ok=True)
+            user_settings.save(results_dir=p)
+            PREVIOUS_RUN_ROOTS = PREVIOUS_RUN_ROOTS | {RUNS_DIR.resolve()}
+            RUNS_DIR = p.resolve()
+            JOBS.runs_dir = RUNS_DIR
+            JOBS._adopt_checked = 0.0
     return dict(settings_info(), changed=True)
 
 
-def browse_dir(path: str | None, default: Path | None = None) -> dict:
+def browse_dir(path: str | None, default: Path | None = None, camera=False) -> dict:
     """List sub-folders and .tif/.tiff files of a folder (read-only).  ``path='drives'`` lists
     the drive roots.  Hidden/system folders are left out."""
     if path == "drives":
@@ -1071,7 +1465,7 @@ def browse_dir(path: str | None, default: Path | None = None) -> dict:
                         if attrs & 0x6:  # FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
                             continue
                         dirs.append(name)
-                    elif e.is_file() and name.lower().endswith(TIFF_EXT):
+                    elif e.is_file() and name.lower().endswith('.npz' if camera else TIFF_EXT):
                         st = e.stat()
                         files.append({"name": name, "size": st.st_size, "mtime": st.st_mtime})
                 except OSError:
@@ -1102,7 +1496,7 @@ def fallback_inspect(path) -> dict:
     roi = None
     with tifffile.TiffFile(str(p)) as tf:
         s = tf.series[0]
-        shape = tuple(int(v) for v in s.shape)
+        frames, height, width = stack_shape(s)
         dtype = str(s.dtype)
         try:
             mm = tf.micromanager_metadata or {}
@@ -1111,11 +1505,12 @@ def fallback_inspect(path) -> dict:
                 roi = [int(v) for v in r]
         except Exception:
             roi = None
-    frames = int(np.prod(shape[:-2])) if len(shape) > 2 else 1
     obj = guess_objective(p)
-    return {"path": str(p), "frames": frames, "height": shape[-2], "width": shape[-1], "dtype": dtype,
+    acquisition = camera_acquisition(p)
+    return {"path": str(p), "frames": frames, "height": height, "width": width, "dtype": dtype,
+            "exposure_ms": acquisition['exposure_ms'], "exposure_source": acquisition['exposure_source'],
             "objective_guess": obj, "pixel_size_guess_um": OBJECTIVE_PIXEL_UM.get(obj),
-            "micromanager_roi": roi}
+            "micromanager_roi": roi, **movie_timing_options(p)}
 
 
 def default_run_name(movie_path, now: _dt.datetime | None = None) -> str:
@@ -1183,8 +1578,7 @@ class FilePreviews:
 
     def movie(self, path: str) -> Movie:
         p = tiff_path(path)
-        st = p.stat()
-        key = (str(p.resolve()), st.st_mtime, st.st_size)
+        key = str(p.resolve())
         m = self.files.get(key)
         if m is None:
             m = Movie(p.stem, p)
@@ -1198,7 +1592,7 @@ class FilePreviews:
 
     def frame(self, path: str, q: dict) -> bytes:
         m = self.movie(path)
-        info = m.info()
+        reader, info = m.snapshot()
         n = int(q.get("frame", 1))                      # 1-based, like analyze.py --frame
         if not 1 <= n <= info["frames"]:
             raise HttpError(404, f"frame {n} out of range 1..{info['frames']}")
@@ -1207,16 +1601,16 @@ class FilePreviews:
         gamma = float(q.get("gamma", 1.0))
         binning = int(q.get("bin", 1))
         binning = binning if binning in (1, 2, 4, 8) else 1
-        key = (m.path, n, round(vmin, 3), round(vmax, 3), round(gamma, 3), binning)
+        key = (m.path, info["source_version"], n, vmin, vmax, gamma, binning)
         body = self.frames.get(key)
         if body is None:
-            body = render_frame(m.frame(n - 1), vmin, vmax, gamma, binning, 88)
+            body = render_frame(reader[n - 1], vmin, vmax, gamma, binning, 88)
             self.frames.put(key, body)
         return body
 
 
 class Inspector:
-    """Runs ``analyze.py --inspect PATH`` (cached per path + mtime + size); falls back to
+    """Runs ``analyze.py --inspect PATH`` (cached by TIFF and acquisition metadata versions); falls back to
     :func:`fallback_inspect` when the script is missing or fails.  Also runs
     ``analyze.py --preview PATH --frame N`` (bead detections on one frame, cached)."""
 
@@ -1246,19 +1640,43 @@ class Inspector:
             return None, f"analyze.py {what} printed no JSON"
         return res, None
 
-    def preview(self, path: str, frame: int) -> dict:
+    @staticmethod
+    def _camera_args(path, camera, sensor_size):
+        if not camera:
+            return [], (), None
+        try:
+            record = resolve_camera(camera, path)
+        except (ValueError, OSError) as exc:
+            raise HttpError(422, str(exc)) from exc
+        selected = Path(record['map']['file'])
+        args = ['--camera', str(selected)]
+        if sensor_size is not None:
+            try:
+                width = int(sensor_size)
+                if width <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise HttpError(400, 'sensor_size must be a positive whole number of pixels')
+            args += ['--sensor-size', str(width)]
+        version = (str(camera), str(selected), file_version(selected), sensor_size,
+                   tuple((m.name, file_version(m)) for m in sidecar_metadata(path)))
+        return args, version, record
+
+    def preview(self, path: str, frame: int, camera=None, sensor_size=None) -> dict:
         p = tiff_path(path)
         frame = int(frame)
         if frame < 1:
             raise HttpError(400, "frame is 1-based")
-        st = p.stat()
-        key = (str(p.resolve()), st.st_mtime, st.st_size, frame)
+        args, camera_version, record = self._camera_args(p, camera, sensor_size)
+        key = (str(p.resolve()), file_version(p), frame, camera_version)
         with self.lock:
             if key in self.previews:
                 return self.previews[key]
-        res, warn = self._engine(["--preview", str(p), "--frame", str(frame)], self.preview_timeout, "--preview")
+        res, warn = self._engine(["--preview", str(p), "--frame", str(frame), *args], self.preview_timeout, "--preview")
         if res is None:
             raise HttpError(502, warn)
+        if record:
+            res['camera_calibration'] = record
         with self.lock:
             self.previews[key] = res
             while len(self.previews) > 64:
@@ -1268,8 +1686,7 @@ class Inspector:
     def check_calibration(self, path: str) -> dict:
         """``analyze.py --check-calibration``: is this a usable calibration z-stack? (cached)"""
         p = tiff_path(path)
-        st = p.stat()
-        key = ("check", str(p.resolve()), st.st_mtime, st.st_size)
+        key = ("check", str(p.resolve()), file_version(p))
         with self.lock:
             if key in self.previews:
                 return self.previews[key]
@@ -1280,17 +1697,19 @@ class Inspector:
             self.previews[key] = res
         return res
 
-    def check_movie(self, path: str) -> dict:
+    def check_movie(self, path: str, camera=None, sensor_size=None) -> dict:
         """``analyze.py --check-movie``: quick brightness check (bright / dim) of a movie (cached)."""
         p = tiff_path(path)
-        st = p.stat()
-        key = ("movie", str(p.resolve()), st.st_mtime, st.st_size)
+        args, camera_version, record = self._camera_args(p, camera, sensor_size)
+        key = ("movie", str(p.resolve()), file_version(p), camera_version)
         with self.lock:
             if key in self.previews:
                 return self.previews[key]
-        res, warn = self._engine(["--check-movie", str(p)], self.preview_timeout, "--check-movie")
+        res, warn = self._engine(["--check-movie", str(p), *args], self.preview_timeout, "--check-movie")
         if res is None:
             raise HttpError(502, warn)
+        if record:
+            res['camera_calibration'] = record
         with self.lock:
             self.previews[key] = res
         return res
@@ -1306,8 +1725,7 @@ class Inspector:
         p = Path(path)
         if not p.is_file():
             raise HttpError(404, f"file not found: {path}")
-        st = p.stat()
-        key = (str(p.resolve()), st.st_mtime, st.st_size)
+        key = (str(p.resolve()), file_version(p), tuple((m.name, file_version(m)) for m in sidecar_metadata(p)))
         with self.lock:
             if key in self.cache:
                 return dict(self.cache[key])
@@ -1329,16 +1747,6 @@ class Inspector:
 # -- analysis jobs -----------------------------------------------------------
 class JobBusy(Exception):
     pass
-
-
-def _unique_dir(p: Path) -> Path:
-    if not p.exists():
-        return p
-    for i in range(2, 1000):
-        q = p.with_name(f"{p.name}_{i}")
-        if not q.exists():
-            return q
-    raise HttpError(409, f"cannot find a free folder name for {p}")
 
 
 def log_tail(path: Path, n: int = 15, max_bytes: int = 65536) -> list:
@@ -1467,32 +1875,56 @@ li{{margin:2px 0}}</style></head><body><main>{nav}{body}</main></body></html>"""
 GUIDE_VIDEO = REPO / "DH-Tracker guide.mp4"
 
 
-def process_start_time(pid: int) -> float | None:
-    """Start time (epoch s) of a running process, or None if it is not running. Recorded at launch
-    and compared later, so a process number reused by another program is never mistaken for a job."""
-    if not pid:
-        return None
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return None
-        return 0.0
-    import ctypes
-    k32 = ctypes.windll.kernel32
-    h = k32.OpenProcess(0x1000, False, int(pid))          # PROCESS_QUERY_LIMITED_INFORMATION
-    if not h:
-        return None
+@contextmanager
+def _pid_reference(pid):
+    """Hold a Windows process handle during a cancellation so its PID cannot be recycled."""
+    if os.name != "nt" or type(pid) is not int or not 0 < pid < 2**32:
+        yield None
+        return
+    import _winapi
     try:
-        code = ctypes.c_ulong()
-        if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:   # STILL_ACTIVE
-            return None
-        t = [ctypes.c_ulonglong() for _ in range(4)]      # creation, exit, kernel, user (FILETIME)
-        if not k32.GetProcessTimes(h, *[ctypes.byref(v) for v in t]):
-            return None
-        return t[0].value / 1e7 - 11644473600.0
+        handle = _winapi.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    except OSError:
+        handle = None
+    try:
+        yield handle
     finally:
-        k32.CloseHandle(h)
+        if handle is not None:
+            _winapi.CloseHandle(handle)
+
+
+def process_start_time(pid: int) -> float | None:
+    """OS creation time in epoch seconds, including for a job from a previous session."""
+    if type(pid) is not int or not 0 < pid < 2**32:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            # /proc/.../stat field 2 (in parentheses) can contain spaces or a closing parenthesis.
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+            if fields[0] in (b"Z", b"X"):
+                return None
+            boot = next(line.split()[1] for line in Path("/proc/stat").read_bytes().splitlines()
+                        if line.startswith(b"btime "))
+            return int(boot) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError, StopIteration):
+            return None
+    if os.name != "nt":
+        from email.utils import parsedate_to_datetime
+        try:
+            stamp = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], env=dict(os.environ, LC_ALL="C"),
+                                            stderr=subprocess.DEVNULL, text=True, timeout=3)
+            return parsedate_to_datetime(stamp.strip()).timestamp()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    import ctypes
+    import _winapi
+    with _pid_reference(pid) as handle:
+        if handle is None or _winapi.GetExitCodeProcess(handle) != 259:  # STILL_ACTIVE
+            return None
+        times = [ctypes.c_ulonglong() for _ in range(4)]  # creation, exit, kernel, user FILETIME
+        if not ctypes.windll.kernel32.GetProcessTimes(ctypes.c_void_p(handle), *map(ctypes.byref, times)):
+            return None
+        return times[0].value / 1e7 - 11644473600.0
 
 
 class Job:
@@ -1515,10 +1947,19 @@ class Job:
     def alive(self) -> bool:
         if self.proc is not None:
             return self.proc.poll() is None
-        if self.pid:                                  # adopted: the same process (start time) still running
-            t = process_start_time(self.pid)
-            return t is not None and (self.pid_started is None or abs(t - self.pid_started) < 2.0)
-        return False
+        current = process_start_time(self.pid)
+        if current is None:
+            return False
+        if self.has_process_identity:
+            return current == self.pid_started
+        # Older job files may have no creation stamp (or zero on Unix). Allow progress
+        # monitoring, but stop if this PID was issued after the job record was saved.
+        return (current <= self.job_path.stat().st_mtime + 1 and
+                (read_json_retry(self.status_path) or {}).get("state") in (None, "running"))
+
+    @property
+    def has_process_identity(self):
+        return type(self.pid_started) in (int, float) and math.isfinite(self.pid_started) and self.pid_started > 0
 
 
 class JobManager:
@@ -1572,6 +2013,10 @@ class JobManager:
         for m in movies:
             if not Path(m).is_file():
                 raise ValueError(f"movie not found: {m}")
+        camera = str(body.get('camera') or '').strip()
+        if camera:
+            for m in movies:
+                resolve_camera(camera, m)
         name = str(body.get("name") or "").strip()
         planes = body.get("calibration_planes")
         if planes in (None, "", []):
@@ -1586,7 +2031,13 @@ class JobManager:
             if not 1 <= a <= b:
                 raise ValueError("calibration_planes must satisfy 1 <= first <= last")
             planes = (a, b)
-        return {"calibration": cal, "movies": movies,
+        mode = body.get("movie_timing") or None
+        if mode is not None and mode not in MOVIE_TIMING_MODES:
+            raise ValueError("movie_timing must be recorded or lyndsey")
+        interval = num("frame_interval_ms", required=False)
+        if mode is not None and interval is not None:
+            raise ValueError("choose per-movie timing or a shared frame interval")
+        return {"calibration": cal, "movies": movies, "camera": camera or None,
                 "pixel_size_um": num("pixel_size_um"),
                 # None: analyze.py derives it (stage speed in the name × frame interval), or stops if it cannot
                 "z_step_um": num("z_step_um", required=False),
@@ -1596,7 +2047,7 @@ class JobManager:
                 "name": safe_label(name, "run")[:80] if name else None,
                 "matlab": bool(body.get("matlab", True)),
                 "true_depth": bool(body.get("true_depth", False)),
-                "frame_interval_ms": num("frame_interval_ms", required=False)}
+                "movie_timing": mode, "frame_interval_ms": interval}
 
     def start(self, body: dict) -> dict:
         p = self.validate(body)
@@ -1605,8 +2056,7 @@ class JobManager:
             if cur is not None:
                 raise JobBusy(f"an analysis is already running ({cur.name})")
             name = p["name"] or default_run_name(p["movies"][0])
-            out = _unique_dir(self.runs_dir / name)
-            out.mkdir(parents=True)
+            out = create_run_directory(self.runs_dir / name)
             name = out.name
             cmd = self._command() + ["--calibration", p["calibration"]]
             for m in p["movies"]:
@@ -1621,13 +2071,17 @@ class JobManager:
                 cmd += ["--calibration-planes", "%d:%d" % p["calibration_planes"]]
             if p["min_snr"] is not None:
                 cmd += ["--min-snr", repr(p["min_snr"])]
+            if p["camera"]:
+                cmd += ["--camera", p["camera"]]
             if not p["matlab"]:
                 cmd.append("--no-matlab")
             if p["true_depth"]:
                 cmd.append("--true-depth")
             if p["frame_interval_ms"] is not None:
                 cmd += ["--frame-interval", repr(p["frame_interval_ms"])]
-            job = Job(uuid.uuid4().hex[:12], cmd, out, "runs/" + name, name)
+            elif p["movie_timing"]:
+                cmd += ["--movie-timing", p["movie_timing"]]
+            job = Job(uuid.uuid4().hex[:12], cmd, out, run_id_for(out, runs_dir=self.runs_dir), name)
             now = _dt.datetime.now().isoformat(timespec="seconds")
             write_json_atomic(job.status_path, {"state": "running", "stage": "starting", "progress": 0.0,
                                                 "message": "launching analysis", "started": now,
@@ -1639,7 +2093,7 @@ class JobManager:
             try:
                 job.proc = subprocess.Popen(cmd, stdout=job.log_fh, stderr=subprocess.STDOUT,
                                             stdin=subprocess.DEVNULL, cwd=str(PIPELINE_DIR), env=env,
-                                            creationflags=_NO_WINDOW)
+                                            creationflags=_NO_WINDOW, start_new_session=os.name != "nt")
             except OSError as e:
                 job.log_fh.close()
                 write_json_atomic(job.status_path, {"state": "error", "stage": "launch", "progress": 0.0,
@@ -1674,7 +2128,7 @@ class JobManager:
                 continue
             info = read_json_retry(jp) or {}
             job = Job(info.get("job_id") or uuid.uuid4().hex[:12], info.get("cmd") or [], d,
-                      info.get("run_id") or "runs/" + d.name, info.get("name") or d.name)
+                      run_id_for(d, runs_dir=self.runs_dir), info.get("name") or d.name)
             job.pid, job.pid_started = info.get("pid"), info.get("pid_started")
             try:
                 job.started = _dt.datetime.fromisoformat(st.get("started")).timestamp()
@@ -1717,7 +2171,7 @@ class JobManager:
             if job.cancelled:
                 st.update(state="cancelled", message="cancelled by user", updated=now,
                           error=st.get("error"))
-            elif state in ("done", "error"):
+            elif state in ("done", "error", "cancelled"):
                 return
             elif rc == 0 and (job.output / "run_info.json").is_file():
                 st.update(state="done", progress=1.0, message=st.get("message") or "finished", updated=now)
@@ -1750,6 +2204,7 @@ class JobManager:
         out.update(st)
         out.update({"job_id": job.id, "name": job.name, "run_id": job.run_id, "output": str(job.output),
                     "pid": job.proc.pid if job.proc else job.pid, "alive": alive,
+                    "can_cancel": alive and (job.proc is not None or job.has_process_identity),
                     "elapsed_s": round((job.ended or time.time()) - job.started, 1),
                     "log_tail": log_tail(job.log_path, 15)})
         try:
@@ -1767,32 +2222,41 @@ class JobManager:
 
     def cancel(self, job_id: str) -> dict:
         job = self.get(job_id)
-        job.cancelled = True
-        if job.proc is None:                           # adopted from an earlier explorer session
-            if job.alive:
-                kill_pid_tree(job.pid)
+        if not job.alive or (read_json_retry(job.status_path) or {}).get("state") in ("done", "error", "cancelled"):
+            return self.status(job_id)
+        pid = job.proc.pid if job.proc is not None else job.pid
+        with _pid_reference(pid) as held:
+            if not job.alive:
+                return self.status(job_id)
+            if job.proc is None and (not job.has_process_identity or (os.name == "nt" and held is None)):
+                raise HttpError(409, "This older job has no verified process identity. Its progress is available.")
+            job.cancelled = True
+            try:
+                kill_pid_tree(pid)
+            except OSError:
+                job.cancelled = False
+                raise
+        if job.proc is not None:
+            try:
+                job.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                job.proc.kill()
+                job.proc.wait(timeout=5)
+        else:
             for _ in range(30):
                 if not job.alive:
                     break
                 time.sleep(0.5)
-            self._finalize(job)
-            return self.status(job_id)
-        if job.alive:
-            kill_tree(job.proc)
-        try:
-            job.proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            job.proc.kill()
-            job.proc.wait(timeout=5)
+            if job.alive:
+                job.cancelled = False
+                raise HttpError(409, "The analysis is still running after the cancellation request.")
         self._finalize(job)
         return self.status(job_id)
 
 
 def kill_tree(proc: subprocess.Popen):
-    if os.name == "nt":
+    if proc.poll() is None:
         kill_pid_tree(proc.pid)
-    else:
-        proc.kill()
 
 
 def kill_pid_tree(pid: int):
@@ -1802,8 +2266,13 @@ def kill_pid_tree(pid: int):
                        creationflags=_NO_WINDOW)
     else:
         try:
-            os.kill(pid, 9)
-        except OSError:
+            # New analyses start a dedicated session. Older non-leaders share their
+            # caller's group, so only their verified process can be signalled here.
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, 9)
+            else:
+                os.kill(pid, 9)
+        except ProcessLookupError:
             pass
 
 
@@ -1813,7 +2282,20 @@ PREVIEWS = FilePreviews()
 
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
-LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
+class ExplorerServer(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets two servers listen on the same address at once.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class ExplorerIPv6Server(ExplorerServer):
+    address_family = socket.AF_INET6
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1834,7 +2316,7 @@ class Handler(BaseHTTPRequestHandler):
     # (\\server\share) in one would make Windows try to sign in to that server with the user's account.
     def _refused(self, api: bool) -> str | None:
         host = (self.headers.get("Host") or "").strip().lower()
-        if self.server.server_address[0] in LOOPBACK and host.rsplit(":", 1)[0] not in LOOPBACK_NAMES:
+        if self.server.server_address[0] in LOOPBACK and not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", host):
             return "unknown host"
         if api:
             site = self.headers.get("Sec-Fetch-Site")
@@ -1869,6 +2351,8 @@ class Handler(BaseHTTPRequestHandler):
         m = self.st.movies.get(name)
         if m is None:
             raise KeyError(f"unknown movie {name!r}")
+        if localization_pending(read_json_retry(self.st.results/'run_info.json'), name):
+            raise HttpError(409, 'This movie has an unfinished localization run. Finish or rerun the analysis before opening its results.')
         return m
 
     # -- routes --
@@ -1883,6 +2367,8 @@ class Handler(BaseHTTPRequestHandler):
             why = self._refused(path.startswith("/api/"))
             if why:
                 return self._err(403, f"refused: {why}")
+            if path == "/api/instance":
+                return self._json({"install_dir": str(REPO)})
             if path.startswith("/api/"):
                 self.st = state_for(q.get("run"))
                 return self._api_get(path, q)
@@ -1914,12 +2400,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_get(self, path, q):
         parts = [p for p in path.split("/") if p][1:]  # drop 'api'
+        if parts and parts[0] in ('movie', 'movies', 'exports', 'tracking') and (self.st.results/COORDINATE_PENDING).is_dir():
+            raise HttpError(409, "Coordinate conversion is being published. Resume the conversion if it was interrupted.")
         if parts == ["movies"]:
             out = []
+            info = read_json_retry(self.st.results/'run_info.json')
+            names = declared_movies(info)
             for name, m in self.st.movies.items():
-                lp = find_localization_file(self.st.results, name)
-                dp = find_drift_file(self.st.results, name)
-                rp = find_rejected_file(self.st.results, name)
+                listed = (names is None or name in names) and not localization_pending(info, name)
+                lp = find_localization_file(self.st.results, name) if listed else None
+                dp = find_drift_file(self.st.results, name) if listed else None
+                rp = find_rejected_file(self.st.results, name) if listed else None
                 out.append({"name": name, "path": str(m.path), "available": m.available,
                             "localizations": lp.name if lp else None,
                             "drift": dp.name if dp else None, "rejected": rp.name if rp else None})
@@ -1927,11 +2418,13 @@ class Handler(BaseHTTPRequestHandler):
                                "pixel_size_um": self.st.pixel_size_um})
         if parts == ["runs"]:
             runs = list_runs()
-            if not any(r["id"] == STATE.run_id for r in runs) and STATE.results.is_dir():
-                runs.insert(0, run_entry(STATE.run_id, STATE.results))   # custom --results folder
-            return self._json({"runs": runs, "active": STATE.run_id})
+            active = state_for(None)
+            for state in (active, self.st):
+                if not any(r["id"] == state.run_id for r in runs) and state.results.is_dir():
+                    runs.insert(0, run_entry(state.run_id, state.results))
+            return self._json({"runs": runs, "active": active.run_id})
         if parts == ["browse"]:
-            return self._json(browse_dir(q.get("path") or None, user_settings.data_dir()))
+            return self._json(browse_dir(q.get("path") or None, user_settings.data_dir(), q.get("kind") == "camera"))
         if parts == ["settings"]:
             return self._json(settings_info())
         if parts == ["version"]:
@@ -1944,11 +2437,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(PREVIEWS.info(q.get("path", "")))
         if parts == ["preview_frame"]:
             body = PREVIEWS.frame(q.get("path", ""), q)
-            return self._send(200, body, "image/jpeg", {"Cache-Control": "private, max-age=600"})
+            return self._send(200, body, "image/jpeg", {"Cache-Control": "no-store"})
         if parts == ["check_calibration"]:
             return self._json(INSPECT.check_calibration(q.get("path", "")))
         if parts == ["check_movie"]:
-            return self._json(INSPECT.check_movie(q.get("path", "")))
+            return self._json(INSPECT.check_movie(q.get("path", ""), q.get("camera"), q.get("sensor_size")))
         if parts == ["recent_calibrations"]:
             return self._json(INSPECT.recent_calibrations())
         if parts == ["preview"]:
@@ -1956,20 +2449,39 @@ class Handler(BaseHTTPRequestHandler):
                 frame = int(q.get("frame", ""))
             except ValueError:
                 raise HttpError(400, "frame (1-based) required")
-            return self._json(INSPECT.preview(q.get("path", ""), frame))
+            return self._json(INSPECT.preview(q.get("path", ""), frame, q.get("camera"), q.get("sensor_size")))
         if parts == ["jobs", "current"]:
             return self._json({"job": JOBS.current()})
         if len(parts) == 2 and parts[0] == "jobs":
             return self._json(JOBS.status(parts[1]))
         if parts == ["tracking", "defaults"]:
-            return self._json(self.st.tracking_defaults())
+            movie = q.get("movie")
+            if movie is not None:
+                self._movie(movie)
+            return self._json(self.st.tracking_defaults(movie))
         if len(parts) >= 3 and parts[0] == "movie":
             m = self._movie(parts[1])
             if parts[2] == "info":
-                if not m.available:
-                    return self._err(404, f"movie file not found: {m.path}")
-                info = m.info(self.st.pixel_size_um)
-                lp = find_localization_file(self.st.results, m.name)
+                run_info = read_json_retry(self.st.results/'run_info.json') or {}
+                names = declared_movies(run_info)
+                listed = names is None or m.name in names
+                lp = find_localization_file(self.st.results, m.name) if listed else None
+                available = m.available
+                if not available and lp is None:
+                    return self._err(404, f"no movie file or saved localizations for {m.name}")
+                if not listed:
+                    info = m.info(self.st.pixel_size_um)
+                    info.update(pixel_size_source='viewer default', camera_calibration=None,
+                                recorded_timing=recorded_timing(m.path), localizations=None, drift=None, rejected=None,
+                                motion={"state": "none"})
+                    return self._json(info)
+                px, scale_source = movie_pixel_calibration(self.st.results, m.name, run_info, self.st.pixel_size_um)
+                entries = run_info.get('movies')
+                entry = entries.get(m.name) if isinstance(entries, dict) else None
+                info = m.info(px) if available else saved_view_info(self.st, m, entry, px)
+                info['pixel_size_source'] = scale_source
+                info['camera_calibration'] = published_camera(self.st.results, m.name, run_info)
+                info["recorded_timing"] = recorded_timing(m.path) if available else None
                 dp = find_drift_file(self.st.results, m.name)
                 rp = find_rejected_file(self.st.results, m.name)
                 info["localizations"] = lp.name if lp else None
@@ -1978,6 +2490,8 @@ class Handler(BaseHTTPRequestHandler):
                 info["motion"] = motion_info(self.st, m.name)
                 return self._json(info)
             if parts[2] == "motion":
+                if not self.st.results_listed(m.name):
+                    return self._json({"state": "none"})
                 return self._json(motion_info(self.st, m.name))
             if parts[2] == "frame" and len(parts) == 4:
                 return self._frame(m, int(parts[3]), q)
@@ -1996,6 +2510,11 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
                 return self._err(404, "not found")
             p = (self.st.results / "exports" / name)
+            pending = p.parent / ".export-publishing"
+            if pending.exists():
+                from filelock import FileLock
+                with FileLock(str(p.parent / ".export.lock"), timeout=30):
+                    _finish_export(pending)
             if p.parent.resolve() != (self.st.results / "exports").resolve() or not p.is_file():
                 return self._err(404, "not found")
             return self._send(200, p.read_bytes(), MIME.get(p.suffix, "application/octet-stream"),
@@ -2003,7 +2522,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._err(404, "unknown endpoint")
 
     def _frame(self, m: Movie, i: int, q: dict):
-        info = m.info()
+        if not m.available:
+            return self._err(404, f"movie file not found: {m.path}")
+        reader, info = m.snapshot()
+        if q.get("version") and q["version"] != info["source_version"]:
+            return self._err(409, "The movie file changed. Reload the movie to view the new frames.")
         if not (0 <= i < info["frames"]):
             return self._err(404, "frame out of range")
         vmin = float(q.get("vmin", info["default_vmin"]))
@@ -2019,15 +2542,14 @@ class Handler(BaseHTTPRequestHandler):
             d = self.st.drift(m.name)
             if d is not None:
                 shift = d["map"].get(i + 1, (0.0, 0.0))
-        key = (m.name, i, round(vmin, 3), round(vmax, 3), round(gamma, 4), binning, quality, fmt,
-               None if shift is None else (round(shift[0], 4), round(shift[1], 4)))
+        key = (m.path, info["source_version"], i, vmin, vmax, gamma, binning, quality, fmt, shift)
         body = self.st.frame_cache.get(key)
         if body is None:
-            body = render_frame(m.frame(i), vmin, vmax, gamma, binning, quality, fmt,
+            body = render_frame(reader[i], vmin, vmax, gamma, binning, quality, fmt,
                                 shift=shift, cval=info["stats"]["p50"])
             self.st.frame_cache.put(key, body)
         self._send(200, body, "image/png" if fmt == "png" else "image/jpeg",
-                   {"Cache-Control": "private, max-age=3600"})
+                   {"Cache-Control": "private, max-age=3600" if q.get("version") and shift is None else "no-store"})
 
     def do_POST(self):
         try:
@@ -2041,14 +2563,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(413, "payload too large")
             body = json.loads(self.rfile.read(n) or b"{}")
             self.st = state_for({k: v[-1] for k, v in parse_qs(u.query).items()}.get("run"))
-            if u.path == "/api/export":
-                return self._export(body)
-            if u.path == "/api/export_roi":
-                return self._export_roi(body)
-            if u.path == "/api/export_field":
-                return self._json(write_field_export(body, self.st.results / "exports"))
-            if u.path == "/api/export_animation":
-                return self._json(write_animation(body, self.st.results / "exports"))
+            if u.path.startswith(('/api/movie/', '/api/export')) and (self.st.results/COORDINATE_PENDING).is_dir():
+                raise HttpError(409, "Finish publishing the coordinate conversion before modifying this run.")
+            if u.path in ("/api/export", "/api/export_roi", "/api/export_field", "/api/export_animation"):
+                with result_publish_lock(self.st.results):
+                    if (self.st.results/COORDINATE_PENDING).is_dir():
+                        raise HttpError(409, "Finish publishing the coordinate conversion before exporting.")
+                    if u.path == "/api/export":
+                        return self._export(body)
+                    if u.path == "/api/export_field":
+                        self._check_export_sources(body["movie"], body.setdefault("info", {}))
+                        return self._json(write_field_export(body, self.st.results / "exports"))
+                    if u.path == "/api/export_roi":
+                        self._check_export_sources(body["movie"], body, body.get("rois", []), allow_raw=True)
+                        return self._export_roi(body)
+                    self._check_export_sources(body["movie"], body)
+                    return self._json(write_animation(body, self.st.results / "exports"))
             if u.path == "/api/runs/select":
                 return self._select_run(body)
             if u.path == "/api/open_exports":
@@ -2100,71 +2630,126 @@ class Handler(BaseHTTPRequestHandler):
         loc = self.st.loc(movie)
         if loc is None:
             return self._err(404, "no localizations")
-        rows = body.get("rows")
-        if rows is None and "tracks" in body:
-            tr = np.asarray(body["tracks"], dtype=float)
-            rows = np.nonzero(np.isin(loc["data"]["track_number"], tr))[0].tolist()
-        if not rows:
-            return self._err(400, "nothing to export (0 rows)")
+        if "localization_version" in body and body["localization_version"] != loc.get("table_version"):
+            return self._err(409, "The localization or motion table changed. Reload the movie and select the tracks again.")
         extra = {k: body[k] for k in ("filters", "selection", "rois", "label", "note") if k in body}
         extra["source"] = Path(loc["path"]).name
+        if loc.get("table_version"):
+            extra["localization_version"] = loc["table_version"]
         extra["z_convention"] = "up: z is height, positive toward the indenter (which comes from above)" + \
             (" (converted from the folder's stack-index z on loading)" if loc.get("z_converted") else "")
         drift = self.st.drift(movie)
+        if "drift_version" in body and body["drift_version"] != (drift.get("table_version") if drift else None):
+            return self._err(409, "The drift corrections changed. Reload the movie before exporting.")
         if drift is not None:
             extra["drift_source"] = Path(drift["path"]).name
-        overrides = None
+            if drift.get("table_version"):
+                extra["drift_version"] = drift["table_version"]
+            extra["z_drift_centered_on_load"] = drift.get("z_smoothed_on_load", False)
+        overrides = {}
+        track_numbers = loc["data"]["track_number"]
         if body.get("tracking") == "retrack":
-            rt = self.st.current_retrack(movie)
+            rt = self.st.current_retrack(movie, body.get("retrack_id"), loc)
             if rt is None:
                 return self._err(409, "re-tracking result is stale or missing; run it again")
-            overrides = {"pipelineTrackNumber": loc["data"]["track_number"],
-                         "track_number": rt["track_number"].astype(float),
-                         "shortTrack": rt["short"].astype(float)}
+            # Original track posteriors and shifts describe different trajectories after re-linking.
+            cols = [c for c in loc["columns"] if c not in MOTION_COLUMNS]
+            loc = {**loc, "columns": cols, "data": {c: loc["data"][c] for c in cols}}
+            track_numbers = rt["track_number"]
+            overrides = {"pipelineTrackNumber": loc["data"]["track_number"], "track_number": track_numbers,
+                         "shortTrack": rt["short"], "trackLength": np.bincount(track_numbers)[track_numbers]}
             extra["tracking"] = rt["summary"]
         else:
             extra["tracking"] = "pipeline"
-        mode = body.get("coordinates", "raw")
-        px = self.st.pixel_size_um or PIXEL_SIZE_UM
-        ana = analysis_columns(loc, mode, drift, px)
+        rows = body.get("rows")
+        if rows is None and "tracks" in body:
+            rows = np.flatnonzero(np.isin(track_numbers, np.asarray(body["tracks"], dtype=float))).tolist()
+        if not rows:
+            return self._err(400, "nothing to export (0 rows)")
+        run_info = read_json_retry(self.st.results/'run_info.json') or {}
+        names = declared_movies(run_info)
+        if localization_pending(run_info, movie) or (names is not None and movie not in names):
+            return self._err(409, 'The movie selection changed. Reload the completed run before exporting.')
+        px, extra['pixel_size_source'] = movie_pixel_calibration(self.st.results, movie, run_info, self.st.pixel_size_um)
+        camera = published_camera(self.st.results, movie, run_info)
+        if camera:
+            extra['camera_calibration'] = camera
+        if "pixel_size_um" in body and body["pixel_size_um"] != px:
+            return self._err(409, "The lateral pixel size changed. Reload the movie before exporting.")
+        ana = analysis_columns(loc, body.get("coordinates", "raw"), drift, px)
         extra["coordinates"] = ana.pop("mode")
+        extra["coordinate_settings"] = ana.pop("settings")
         extra["analysis_units"] = f"xAnalysis, yAnalysis, zAnalysis in µm (x, y: image pixels × {px} µm/px)"
-        overrides = {**(overrides or {}), **ana}
+        overrides.update(ana)
         res = write_export(loc, rows, self.st.results / "exports", movie, body.get("label", "export"), extra,
-                           drift=drift, overrides=overrides, pixel_size_um=self.st.pixel_size_um)
+                           drift=drift, overrides=overrides, pixel_size_um=px)
         res["csv_url"] = "/api/exports/" + Path(res["csv"]).name
         res["mat_url"] = "/api/exports/" + Path(res["mat"]).name
         return self._json(res)
 
     def _retrack(self, movie, body):
         self._movie(movie)
+        retrack_id = body.get("retrack_id")
+        if retrack_id is not None and not isinstance(retrack_id, str):
+            raise ValueError("invalid re-tracking id")
         if body.get("method") == "reset":
-            self.st.retracks.pop(movie, None)
+            self.st.retracks.discard((movie, retrack_id))
             return self._json({"reset": True})
-        res = self.st.retrack(movie, body)
+        res = self.st.retrack(movie, body, retrack_id)
         return self._json({"track_number": res["track_number"].tolist(),
                            "short": res["short"].astype(int).tolist(),
                            "summary": res["summary"]})
 
     def _select_run(self, body):
         rid = str(body.get("id") or "")
-        if rid == STATE.run_id:
-            path = STATE.results
-        else:
-            path = resolve_run_id(rid)
+        if not rid:
+            raise HttpError(404, "missing run id")
+        path = state_for(rid).results
         if not _loc_movie_names(path):
             raise HttpError(409, f"{path.name} has no localization results yet")
-        select_results(path)
-        return self._json({"run": STATE.run_id, "results": str(STATE.results), "pixel_size_um": PIXEL_SIZE_UM,
-                           "movies": list(STATE.movies)})
+        selected = select_results(path)
+        return self._json({"run": selected.run_id, "results": str(selected.results),
+                           "pixel_size_um": selected.pixel_size_um, "movies": list(selected.movies)})
+
+    def _check_export_sources(self, name, metadata, rois=(), *, allow_raw=False):
+        movie = self._movie(name)
+        if not isinstance(metadata, dict) or not isinstance(rois, (list, tuple)) or not all(isinstance(r, dict) for r in rois):
+            raise ValueError("Invalid export metadata or ROI list")
+        info = read_json_retry(self.st.results/"run_info.json") or {}
+        names = declared_movies(info)
+        unlisted = names is not None and name not in names
+        if unlisted and not (allow_raw and self.st.include_added_movies and name in MOVIE_OVERRIDES):
+            raise HttpError(409, "The movie is absent from the current analysis run.")
+        sources = [metadata, *rois]
+        for column, load in (("localization_version", self.st.loc), ("drift_version", self.st.drift)):
+            expected = [s[column] for s in sources if column in s]
+            if expected:
+                data = load(name)
+                version = data.get("table_version") if data else None
+                if any(v != version for v in expected):
+                    raise HttpError(409, "The localization or drift data changed. Reload before exporting.")
+        if "movie_version" in metadata:
+            version = ":".join(map(str, file_version(movie.path))) if movie.available else None
+            if version != metadata["movie_version"]:
+                raise HttpError(409, "The source movie changed. Reload before exporting.")
+        pixel, source = ((self.st.pixel_size_um, 'viewer default') if unlisted else
+                         movie_pixel_calibration(self.st.results, name, info, self.st.pixel_size_um))
+        if "pixel_size_um" in metadata and metadata["pixel_size_um"] != pixel:
+            raise HttpError(409, "The lateral pixel size changed. Reload before exporting.")
+        camera = None if unlisted else published_camera(self.st.results, name, info)
+        if "camera_calibration" in metadata and metadata["camera_calibration"] != camera:
+            raise HttpError(409, "The camera calibration changed. Reload before exporting.")
+        metadata.update(pixel_size_um=pixel, pixel_size_source=source)
+        if camera:
+            metadata["camera_calibration"] = camera
 
     def _export_roi(self, body):
         movie = safe_label(body.get("movie", "movie"))
-        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = export_stamp()
         out = self.st.results / "exports"
         out.mkdir(parents=True, exist_ok=True)
         p = out / f"{ts}_{movie}_rois.json"
-        p.write_text(json.dumps(body, indent=1), encoding="utf-8")
+        write_json_atomic(p, body)
         return self._json({"json": str(p), "url": "/api/exports/" + p.name})
 
 
@@ -2200,7 +2785,7 @@ def parse_args(argv=None):
     ap.add_argument("--movie", action="append", default=[], metavar="NAME=PATH",
                     help="add/override a movie (repeatable)")
     ap.add_argument("--runs-dir", default=None,
-                    help="folder for new analysis runs (default: the results folder chosen at setup / in ☰ › Folders)")
+                    help="folder for new analysis runs (defaults to the results folder chosen during setup or in the Folders menu)")
     ap.add_argument("--analyze-script", default=None,
                     help="analysis engine script (default DHPSF_pipeline/analyze.py; for testing)")
     ap.add_argument("--open-browser", action="store_true",
@@ -2213,26 +2798,56 @@ def movies_from_run_info(results: Path):
     info_path = results / "run_info.json"
     if not info_path.is_file():
         return None, None
-    info = json.loads(info_path.read_text())
-    movies = {name: Path(m["path"]) for name, m in info.get("movies", {}).items()}
-    return movies, info.get("pixel_size_um")
+    info = json.loads(info_path.read_text(encoding='utf-8-sig'))
+    if not isinstance(info, dict):
+        raise ValueError('Expected an object in run_info.json')
+    pixel = run_pixel_size(info)
+    if declared_movies(info) is None:
+        return None, pixel
+    records = info["movies"]
+    if isinstance(records, list):
+        records = dict.fromkeys(records)
+    movies = {}
+    for name, entry in records.items():
+        source = entry.get("path") if isinstance(entry, dict) else entry
+        movies[name] = Path(source) if source else results / f"{name}.tif"
+    return movies, pixel
 
 
 MOVIE_OVERRIDES: dict = {}   # --movie NAME=PATH (re-applied to runs that contain NAME)
+
+
+def refresh_state(path, rid, selected, initial=False, force=False):
+    try:
+        version = file_version(path/'run_info.json')
+    except FileNotFoundError:
+        version = None
+    if selected is not None and selected.run_info_version == version and not force:
+        return selected
+    add_new = initial or (selected is not None and selected.include_added_movies)
+    movies, pixel = run_movies(path, MOVIE_OVERRIDES, add_new=add_new)
+    if (selected is None or selected.pixel_size_um != pixel or
+            {k: m.path for k, m in selected.movies.items()} != movies):
+        selected = State(path, movies, rid, pixel)
+    selected.run_info_version = version
+    selected.include_added_movies = add_new
+    return selected
 
 
 def select_results(path: Path, initial: bool = False):
     """Make ``path`` the active results folder (movies + pixel size from its run_info.json)."""
     global STATE, PIXEL_SIZE_UM
     path = Path(path)
-    movies, pixel = run_movies(path, MOVIE_OVERRIDES, add_new=initial)
-    PIXEL_SIZE_UM = pixel
     rid = run_id_for(path)
-    if STATE is None:
-        STATE = State(path, movies, rid, pixel)
-    else:
-        STATE.switch(path, movies, rid, pixel)
-    return STATE
+    with _OTHER_LOCK:
+        same = STATE is not None and STATE.run_id == rid
+        selected = STATE if same else OTHER_STATES.pop(rid, None)
+        selected = refresh_state(path, rid, selected, initial, force=True)
+        if STATE is not None and not same:
+            _remember_state(STATE)
+        STATE = selected
+        PIXEL_SIZE_UM = selected.pixel_size_um
+        return selected
 
 
 # Each page names its run in every request (?run=...), so several tabs or windows can show different
@@ -2242,57 +2857,74 @@ _OTHER_LOCK = threading.Lock()
 MAX_OTHER_STATES = 4
 
 
+def _remember_state(st: State):
+    """Keep recently used runs. In-flight handlers retain their own reference after eviction."""
+    OTHER_STATES[st.run_id] = st
+    if len(OTHER_STATES) > MAX_OTHER_STATES:
+        del OTHER_STATES[next(iter(OTHER_STATES))]
+
+
 def state_for(run_id: str | None) -> State:
-    if not run_id or run_id == STATE.run_id:
-        return STATE
+    global STATE, PIXEL_SIZE_UM
     with _OTHER_LOCK:
+        if run_id and str(run_id).startswith("runs/"):
+            run_id = run_id_for(resolve_run_id(run_id))
+        if not run_id or run_id == STATE.run_id:
+            STATE = refresh_state(STATE.results, STATE.run_id, STATE)
+            PIXEL_SIZE_UM = STATE.pixel_size_um
+            return STATE
         st = OTHER_STATES.pop(run_id, None)
-        if st is None:
-            path = resolve_run_id(run_id)
-            if not _loc_movie_names(path):
-                raise HttpError(409, f"{path.name} has no localization results yet")
-            movies, pixel = run_movies(path, MOVIE_OVERRIDES)
-            st = State(path, movies, run_id_for(path), pixel)
-        OTHER_STATES[run_id] = st
-        while len(OTHER_STATES) > MAX_OTHER_STATES:
-            old = OTHER_STATES.pop(next(iter(OTHER_STATES)))
-            if old._pool is not None:
-                old._pool.shutdown(wait=False, cancel_futures=True)
+        path = st.results if st is not None else resolve_run_id(run_id)
+        if st is None and not _loc_movie_names(path):
+            raise HttpError(409, f"{path.name} has no localization results yet")
+        st = refresh_state(path, run_id_for(path), st)
+        _remember_state(st)
         return st
 
 
 def main(argv=None):
-    global STATE, RUNS_DIR, ANALYZE_SCRIPT
+    global STATE, RUNS_DIR, ANALYZE_SCRIPT, INITIAL_RESULTS
     a = parse_args(argv)
     RUNS_DIR = Path(a.runs_dir or user_settings.results_dir()).resolve()
     if a.analyze_script:
         ANALYZE_SCRIPT = Path(a.analyze_script).resolve()
     JOBS.runs_dir = RUNS_DIR
     results = resolve_results(a.results, RUNS_DIR)
+    INITIAL_RESULTS = results.resolve()
     for spec in a.movie:
         k, _, v = spec.partition("=")
         MOVIE_OVERRIDES[k.strip()] = Path(v.strip())
     select_results(results, initial=True)
-    if a.host not in ("127.0.0.1", "localhost", "::1"):
-        print("warning: serving on a non-loopback host", file=sys.stderr)
     if a.host not in LOOPBACK:
         print(f"WARNING: listening on {a.host}: anyone who can reach this computer on port {a.port} can browse "
               "its folders, read TIFF files and start analyses; there is no password.", flush=True)
-    srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    srv.daemon_threads = True
-    print(f"DH-Tracker explorer: http://{a.host}:{a.port}  (results={results})", flush=True)
+    server_type = ExplorerIPv6Server if ":" in a.host else ExplorerServer
+    try:
+        srv = server_type((a.host, a.port), Handler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) in (10013, 10048):
+            print(f"Cannot bind {a.host} port {a.port}. Another application or Windows has reserved it.",
+                  file=sys.stderr, flush=True)
+            return 98
+        raise
+    host = f"[{a.host}]" if ":" in a.host else a.host
+    url = f"http://{host}:{srv.server_port}"
+    print(f"DH-Tracker explorer: {url}  (results={results})", flush=True)
     if a.open_browser:
         import webbrowser
-        threading.Timer(0.5, webbrowser.open, args=(f"http://{a.host}:{a.port}",)).start()
+        threading.Timer(0.5, webbrowser.open, args=(url,)).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
-        if STATE._pool is not None:
-            STATE._pool.shutdown(cancel_futures=True)
+        with _OTHER_LOCK:
+            states = [STATE, *OTHER_STATES.values()]
+        for st in states:
+            if st._pool is not None:
+                st._pool.shutdown(cancel_futures=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

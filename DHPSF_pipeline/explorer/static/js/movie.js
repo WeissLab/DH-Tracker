@@ -23,12 +23,13 @@ let inflight = 0;
 const stabOn = () => (S.stab && S.drift ? 1 : 0);
 function frameKey(frame, bin) {
   const c = S.contrast;
-  return `${S.run}|${S.movie}|${frame}|${bin}|${c.vmin}|${c.vmax}|${c.gamma}|${stabOn()}`;
+  const shift = stabOn() ? `${S.drift.dxOf(frame)},${S.drift.dyOf(frame)}` : '';
+  return `${S.run}|${S.movie}|${S.info?.source_version}|${frame}|${bin}|${c.vmin}|${c.vmax}|${c.gamma}|${shift}`;
 }
 function frameUrl(frame, bin) {
   const c = S.contrast;
-  // the run id keeps the browser's HTTP cache apart for same-named movies of different runs
-  return `/api/movie/${encodeURIComponent(S.movie)}/frame/${frame - 1}?vmin=${c.vmin}&vmax=${c.vmax}&gamma=${c.gamma}&bin=${bin}${stabOn() ? '&stab=1' : ''}&run=${encodeURIComponent(S.run || '')}`;
+  const version = encodeURIComponent(S.info?.source_version || '');
+  return `/api/movie/${encodeURIComponent(S.movie)}/frame/${frame - 1}?vmin=${c.vmin}&vmax=${c.vmax}&gamma=${c.gamma}&bin=${bin}${stabOn() ? '&stab=1' : ''}&version=${version}&run=${encodeURIComponent(S.run || '')}`;
 }
 function touch(key) { const e = cache.get(key); if (e) { cache.delete(key); cache.set(key, e); } return e; }
 function evict() {
@@ -66,7 +67,7 @@ function pump() {
   }
 }
 export function requestFrame(frame, bin, priority = false) {
-  if (!S.movie || frame < 1 || frame > S.nFrames) return null;
+  if (!S.movie || S.info?.image_available === false || frame < 1 || frame > S.nFrames) return null;
   const key = frameKey(frame, bin);
   let e = touch(key);
   if (e) {
@@ -97,7 +98,7 @@ function bestImage(frame, bin) {
   for (const b of [1, 2, 4]) { if (b === bin) continue; const e2 = cache.get(frameKey(frame, b)); if (e2 && e2.state === 'ok') return e2.img; }
   return null;
 }
-export function isFrameReady(frame) { return !!bestImage(frame, currentBin()); }
+export function isFrameReady(frame) { return S.info?.image_available === false || !!bestImage(frame, currentBin()); }
 export function frameEntry(frame) { return requestFrame(frame, currentBin(), true); }
 
 let cacheBarTimer = null;
@@ -105,10 +106,14 @@ function cacheBarDirty() { if (!cacheBarTimer) cacheBarTimer = setTimeout(() => 
 export function updateCacheBar() {
   const el = document.getElementById('cacheInfo');
   if (!el || !S.ui.drawer) return;   // hidden drawer: skip
+  if (S.info?.image_available === false) { el.textContent = ''; return; }
   const cnt = (b) => { let n = 0; for (let f = 1; f <= S.nFrames; f++) { const e = cache.get(frameKey(f, b)); if (e && e.state === 'ok') n++; } return n; };
   el.textContent = `cached: ${cnt(1)} full · ${cnt(2)} ½ · ${cnt(4)} ¼ of ${S.nFrames}`;
 }
-export function preloadAll(bin = currentBin()) { for (let f = 1; f <= S.nFrames; f++) requestFrame(f, bin); }
+export function preloadAll(bin = currentBin()) {
+  if (S.info?.image_available === false) return;
+  for (let f = 1; f <= S.nFrames; f++) requestFrame(f, bin);
+}
 // background strategy: all frames binned (cheap) first, then full-res near the current frame on idle
 export function backgroundPreload() {
   preloadAll(Math.max(2, currentBin()));
@@ -529,9 +534,12 @@ function drawRois() {
   ctx.setLineDash([6, 4]);
   S.rois.forEach((roi, i) => {
     const col = roi.op === 'remove' ? '#ff6b6b' : '#ffd400';
+    const direction = Number(roi.stabilized ?? S.stab) - Number(S.stab);
+    const shown = direction && S.drift ? { ...roi, pts: roi.pts.map(([x, y]) =>
+      [x + direction * S.drift.dxOf(S.frame), y + direction * S.drift.dyOf(S.frame)]) } : roi;
     ctx.strokeStyle = col;
-    path(roi); ctx.stroke();
-    const [x, y] = roi.pts[0]; const [a, b] = toScreen(x - 0.5, y - 0.5);
+    path(shown); ctx.stroke();
+    const [x, y] = shown.pts[0]; const [a, b] = toScreen(x - 0.5, y - 0.5);
     const sign = roi.op === 'add' ? '+ ' : roi.op === 'remove' ? '− ' : '';
     ctx.fillStyle = col; ctx.font = '12px system-ui'; ctx.fillText(`${sign}ROI${i + 1}`, a + 3, b - 4);
   });
@@ -561,7 +569,7 @@ function colorbar(x, y, w, h, cmap, lo, hi, label, dec = 1) {
 
 function drawHud(stale) {
   ctx.font = '13px system-ui, sans-serif';
-  const hud = `frame ${S.frame} / ${S.nFrames}${stabOn() ? '  ·  stabilized' : ''}${S.tracking ? '  ·  re-tracked' : ''}${stale ? '  ·  loading…' : ''}`;
+  const hud = `frame ${S.frame} / ${S.nFrames}${S.info?.image_available === false ? '  ·  tracks only' : ''}${stabOn() ? '  ·  stabilized' : ''}${S.tracking ? '  ·  re-tracked' : ''}${stale ? '  ·  loading…' : ''}`;
   ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(10, cssH - 34, ctx.measureText(hud).width + 18, 24);
   ctx.fillStyle = stale ? '#ffb347' : '#e8e8e8';
   ctx.fillText(hud, 19, cssH - 17);
@@ -775,11 +783,15 @@ function finishRoi(roi, e) {
   const mode = e && e.altKey ? 'remove' : e && (e.shiftKey || e.ctrlKey || shiftDown) ? 'add' : 'replace';
   // op: how this ROI changed the selection. A plain ROI replaces the selection, so earlier
   // outlines no longer describe it and are dropped; Shift (+) / Alt (−) ROIs are kept.
-  const r = { type: roi.type, op: mode, pts: roi.pts.map(([x, y]) => [+x.toFixed(2), +y.toFixed(2)]) };
+  const r = { type: roi.type, op: mode, pts: roi.pts.map(([x, y]) => [x, y]),
+    frame: S.frame, roi_mode: S.roiMode, stabilized: !!S.stab, filters: { ...S.filters },
+    tracking: S.tracking ? { id: S.tracking.id, ...S.tracking.summary } : 'pipeline',
+    localization_version: S.json?.table_version, drift_version: S.drift?.table_version ?? null };
   drawing = null;
   if (mode === 'replace') S.rois = [];
   S.rois.push(r);
   const ids = tracksInRoi(r, S.roiMode);
+  r.matched_tracks = Array.from(ids).sort((a, b) => a - b);
   emit('roiSelect', { ids, mode });
   emit('rois');
 }
@@ -788,9 +800,14 @@ export function tracksInRoi(roi, mode) {
   const ds = S.ds, F = S.F, out = new Set();
   if (!ds || !F) return out;
   // ROIs are drawn on the displayed image, so test the drawn (image-plane) bead centres
-  const inR = (r) => roiContains(roi, ds.ux[r] + 0.5, ds.uy[r] + 0.5);
+  const direction = Number(S.stab) - Number(roi.stabilized ?? S.stab);
+  const inR = (r) => {
+    const dx = direction && S.drift ? direction * S.drift.dxOf(ds.frame[r]) : 0;
+    const dy = direction && S.drift ? direction * S.drift.dyOf(ds.frame[r]) : 0;
+    return roiContains(roi, ds.ux[r] + 0.5 + dx, ds.uy[r] + 0.5 + dy);
+  };
   if (mode === 'current') {
-    for (const r of frameRowsOk(ds, F, S.frame)) if (inR(r)) out.add(ds.tid[r]);
+    for (const r of frameRowsOk(ds, F, roi.frame ?? S.frame)) if (inR(r)) out.add(ds.tid[r]);
     return out;
   }
   for (let k = 0; k < ds.ids.length; k++) {

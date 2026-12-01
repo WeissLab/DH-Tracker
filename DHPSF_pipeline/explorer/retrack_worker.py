@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 import sys
 import time
-from dataclasses import asdict, fields
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -40,9 +40,9 @@ def _pipeline():
     return _P
 
 
-def defaults() -> dict:
+def defaults(settings=None) -> dict:
     P = _pipeline()
-    cfg = asdict(P.Config())
+    cfg = asdict(P.Config.from_saved(settings or {}))
     out = {k: cfg[k] for k in TRACK_PARAMS if k in cfg}
     out["method"] = cfg.get("tracker", "lap")
     out["methods"] = list(METHODS)
@@ -58,7 +58,7 @@ def build_rows(P, cols: dict) -> np.ndarray:
     return rows
 
 
-def run(cols: dict, params: dict) -> dict:
+def run(cols: dict, params: dict, nframes: int | None = None, settings=None) -> dict:
     """cols: {column name: 1-D array} from the loaded CSV; params: tracker settings.
 
     Returns {"track_number": int array (1..K), "short": bool array, "summary": {...}}.
@@ -66,22 +66,23 @@ def run(cols: dict, params: dict) -> dict:
     """
     t0 = time.perf_counter()
     P = _pipeline()
-    method = params.get("method", "lap")
+    cfg = P.Config.from_saved(settings or {})
+    method = params.get("method", cfg.tracker)
     if method not in METHODS:
         raise ValueError(f"unknown tracking method {method!r}")
-    valid = {f.name for f in fields(P.Config)}
     kw = {"tracker": method}
     for k in TRACK_PARAMS:
-        if k in params and params[k] is not None and k in valid:
+        if k in params and params[k] is not None:
             kw[k] = int(params[k]) if k in ("max_frame_gap", "min_track_length") else float(params[k])
-    cfg = P.Config(**kw)
+    cfg = replace(cfg, **kw)
     rows = build_rows(P, cols)
     for need in ("xMean", "yMean", "frame_number"):
         if not np.isfinite(rows[:, P.C[need]]).all():
             raise ValueError(f"column {need} has missing values")
     if not np.isfinite(rows[:, P.C["angleDegrees"]]).all():
         rows[:, P.C["angleDegrees"]] = np.nan_to_num(rows[:, P.C["angleDegrees"]])
-    out = P.track(rows, cfg)
+    use_depth = "zMicrons" in cols and "zPrecisionUm" in cols
+    out = P.track(rows, cfg, exported_depths=use_depth)
     ids = out[:, 9].astype(np.int64)
     # relabel 1..K in order of first appearance (stable, compact)
     _, first = np.unique(ids, return_index=True)
@@ -93,15 +94,16 @@ def run(cols: dict, params: dict) -> dict:
     lengths = counts[1:]
     min_len = int(kw.get("min_track_length", getattr(cfg, "min_track_length", 1)))
     short = counts[ids] < min_len
-    frames = rows[:, P.C["frame_number"]]
-    nframes = int(np.nanmax(frames) - np.nanmin(frames) + 1) if len(frames) else 0
     kept = lengths[lengths >= min_len]
     summary = {
         "method": method,
-        "params": {k: getattr(cfg, k) for k in TRACK_PARAMS if hasattr(cfg, k)},
+        "params": {k: getattr(cfg, k) for k in TRACK_PARAMS},
+        "depth_gate": ({"link_z_um": cfg.link_z_um, "link_z_sigma": cfg.link_z_sigma,
+                        "link_z_rate_um": cfg.link_z_rate_um, "export_axial_scale": cfg.axial_scale}
+                       if method == "lap" and use_depth else None),
         "n_tracks": int(kept.size),
         "n_tracks_total": int(lengths.size),
-        "n_full_length": int((kept >= nframes).sum()),
+        "n_full_length": int((kept == nframes).sum()) if nframes is not None else None,
         "median_length": float(np.median(kept)) if kept.size else 0.0,
         "n_short_tracks": int((lengths < min_len).sum()),
         "n_short_localizations": int(short.sum()),

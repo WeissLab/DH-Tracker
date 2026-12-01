@@ -1,6 +1,6 @@
 // Entry point: loads data, wires UI controls, playback, selection, tracking, export.
 import { S, PX_UM, setPxUm, withRun } from './state.js';
-import { on, emit, $, $$, clamp, debounce, toast, downloadBlob, downloadUrl, startTask, nextPaint, fetchJsonProgress } from './util.js';
+import { on, emit, $, $$, clamp, debounce, toast, downloadUrl, startTask, nextPaint, fetchJsonProgress } from './util.js';
 import { buildDataset, applyFilters, filteredRows, rowAt, setCoords, buildDrift, subsetJson, origRow } from './data.js';
 import * as M from './movie.js';
 import { initPlots, download3D, perf as plotPerf } from './plots.js';
@@ -18,26 +18,39 @@ async function api(path, opts) {
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 on('toast', ([m, k]) => toast(m, k));
 
-// ------------------------------------------------------------------ busy indicator
-// work without a measurable fraction (a moving bar); see util.startTask for measured progress
-let busyTask = null;
-function busy(text) {
-  if (busyTask) { busyTask.done(); busyTask = null; }
-  if (text) busyTask = startTask(text);
-}
-
 // ------------------------------------------------------------------ movie loading
 let coordUserChoice = null;
+let retrackRequest = 0;
+let movieRequest = 0;
 async function loadMovie(name) {
+  const request = ++movieRequest;
+  const run = S.run;
+  const current = () => request === movieRequest && run === S.run;
+  retrackRequest++;
+  $('#tkRun').disabled = true;
   S.playing = false; updatePlayBtn();
   M.clearQueue();
   const task = startTask(`loading ${name}`);
   try {
     task.set(0.02, 'movie file');
     const info = await api(`/api/movie/${encodeURIComponent(name)}/info`);
+    if (!current()) return;
+    const [json, drift, rej] = await Promise.all([
+      info.localizations ? fetchJsonProgress(withRun(`/api/movie/${encodeURIComponent(name)}/localizations`),
+        (fr, detail) => task.set(fr === null ? null : 0.05 + 0.75 * fr, fr === null ? 'the server is reading the localizations' : `localizations ${detail}`))
+        .catch((e) => { if (current()) toast(`No localizations: ${e.message}`, 'err', 8000); return null; }) : null,
+      info.drift ? api(`/api/movie/${encodeURIComponent(name)}/drift`).catch((e) => { if (current()) toast(`Drift file unreadable: ${e.message}`, 'err'); return null; }) : null,
+      info.rejected ? api(`/api/movie/${encodeURIComponent(name)}/rejected`).catch((e) => { if (current()) toast(`Rejected file unreadable: ${e.message}`, 'err'); return null; }) : null,
+    ]);
+    task.set(0.82, 'building tracks'); await nextPaint();
+    if (!current()) return;
+    const sameMovie = S.movie === name && tkDefaults?.run === run && tkDefaults?.movie === name;
+    if (!sameMovie) tkDefaults = null;
     S.movie = name; S.info = info; S.nFrames = info.frames;
     setPxUm(info.pixel_size_um);
-    S.contrast = { vmin: Math.round(info.default_vmin), vmax: Math.round(info.default_vmax), gamma: 1 };
+    const hasImage = info.image_available !== false;
+    S.contrast = { vmin: hasImage ? Math.round(info.default_vmin) : '', vmax: hasImage ? Math.round(info.default_vmax) : '', gamma: 1 };
+    for (const elem of $$('#vmin, #vmax, #gamma, #btnAuto, #btnPreload, #autoRes')) elem.disabled = !hasImage;
     syncContrastInputs();
     M.setImageSize(info.width, info.height);
     S.sel = new Set(); S.rois = []; S.hover = null; S.tracking = null;
@@ -45,15 +58,6 @@ async function loadMovie(name) {
     setFrame(clamp(S.frame, 1, S.nFrames), true);
     $('#frameSlider').max = S.nFrames;
     M.fitView();
-    const [json, drift, rej] = await Promise.all([
-      // the localization table dominates: 5-80 % of the bar (the server reads the CSV first)
-      fetchJsonProgress(withRun(`/api/movie/${encodeURIComponent(name)}/localizations`),
-        (fr, detail) => task.set(fr === null ? null : 0.05 + 0.75 * fr, fr === null ? 'the server is reading the localizations' : `localizations ${detail}`))
-        .catch((e) => { toast(`No localizations: ${e.message}`, 'err', 8000); return null; }),
-      info.drift ? api(`/api/movie/${encodeURIComponent(name)}/drift`).catch((e) => { toast(`Drift file unreadable: ${e.message}`, 'err'); return null; }) : null,
-      info.rejected ? api(`/api/movie/${encodeURIComponent(name)}/rejected`).catch((e) => { toast(`Rejected file unreadable: ${e.message}`, 'err'); return null; }) : null,
-    ]);
-    task.set(0.82, 'building tracks'); await nextPaint();
     S.drift = drift ? buildDrift(drift) : null;
     S.rej = rej ? buildDataset(rej, S.nFrames) : null;
     S.json = json;
@@ -61,7 +65,7 @@ async function loadMovie(name) {
       const hasCorr = json.columns.includes('xCorrected') && json.columns.includes('yCorrected');
       S.coords = { ...(coordUserChoice || { corr: hasCorr, xy: false, z: false }) };
       buildMain();
-      task.set(0.93, 'filters and views'); await nextPaint();
+      task.set(0.93, 'filters and views');
       S.filters = { ...S.filters, fStart: 1, fEnd: S.nFrames };
       S.disp.a = 1; S.disp.b = S.nFrames;
       syncFilterInputs(); syncDispInputs();
@@ -69,18 +73,46 @@ async function loadMovie(name) {
       $('#fRecWrap').classList.toggle('hidden', !S.ds.has.recovered);
       $('#dataInfo').textContent = `${json.source} · ${S.ds.n.toLocaleString()} localizations · ${S.ds.ids.length} tracks`;
     } else $('#dataInfo').textContent = 'no localization file';
+    const camera = info.camera_calibration;
+    if (camera?.map) {
+      const map = camera.map;
+      const gain = map.gain_status?.startsWith('estimate') && map.gain_electrons_per_adu != null
+        ? ` · estimated gain ${map.gain_electrons_per_adu} e−/ADU` : '';
+      $('#dataInfo').textContent += ` · ${map.exposure_ms != null ? map.exposure_ms + ' ms ' : ''}dark map${gain}`;
+      if (camera.conflicts?.length) $('#dataInfo').textContent += ' · ' + camera.conflicts.join(', ');
+    }
+    if (info.pixel_size_source?.includes('unavailable')) $('#dataInfo').textContent += ` · ${info.pixel_size_um} µm/px from ${info.pixel_size_source}`;
+    if (!hasImage) $('#dataInfo').textContent += info.extent_source === 'extent of saved detections'
+      ? ' · TIFF unavailable · view spans saved detections' : ' · TIFF unavailable · showing saved tracks';
+    $('#dataInfo').title = [info.path, camera?.map?.file, info.pixel_size_source].filter(Boolean).join('\n');
     updateCoordControls();
     recompute(false);
     updateTrackingUi();
+    const timing = info.recorded_timing;
+    const saved = info.motion?.timing;
+    const suggested = saved?.time_unit === 's' && saved.frame_interval_ms == null
+      ? timing?.mean_interval_ms ?? saved.camera_interval_ms : null;
+    $('#motionDt').value = info.motion?.frame_interval_ms ?? suggested ?? '';
+    const recorded = $('#motionRecordedDt');
+    recorded.classList.toggle('hidden', !timing);
+    if (timing) {
+      recorded.textContent = `use recorded ${timing.mean_interval_ms.toFixed(3)} ms`;
+      recorded.title = `Mean across ${timing.frame_count} frames in ${timing.source}. Individual intervals span ${timing.min_interval_ms}–${timing.max_interval_ms} ms.`;
+      recorded.onclick = () => { $('#motionDt').value = timing.mean_interval_ms; };
+    }
     updateMotionUi(info.motion);
+    if (info.motion?.job?.state === 'running') followMotion(request, name, info);
     emit('data');
     emit('selection');
     emit('frame');
     M.backgroundPreload();
+    if (document.querySelector('details[data-sec=tracking]').open) await loadTrackingDefaults();
   } catch (e) {
+    if (!current()) return;
     toast(`Failed to load ${name}: ${e.message}`, 'err', 10000);
+    $('#movieSel').value = S.movie || '';
     console.error(e);
-  } finally { task.done(); }
+  } finally { task.done(); if (current()) $('#tkRun').disabled = !S.json || !tkDefaults; }
 }
 
 // (re)build the main dataset from the raw table, honouring an active re-tracking
@@ -233,9 +265,24 @@ on('rois', updateSelPill);
 // ---- starred tracks: a bar of chips under the selection pill, saved per run + movie.
 // Stars refer to pipeline track numbers, so they are hidden (not lost) while re-tracked.
 const starKey = () => `dhpsf.starred|${S.run || ''}|${S.movie || ''}`;
+let earlierStars = null;
 function loadStars() {
   S.starred = new Set();
-  try { const v = JSON.parse(localStorage.getItem(starKey()) || '[]'); if (Array.isArray(v)) S.starred = new Set(v); } catch (e) { /* storage unavailable */ }
+  earlierStars = null;
+  try {
+    const current = localStorage.getItem(starKey());
+    if (current !== null) {
+      const ids = JSON.parse(current);
+      if (Array.isArray(ids)) S.starred = new Set(ids);
+    } else if (/[\\/]/.test(S.run)) {
+      // Old browser favorites named only the run's basename. Let the user bind them
+      // once to the correct experiment when results folders contain matching names.
+      const label = S.run.split(/[\\/]/).pop();
+      const key = `dhpsf.starred|runs/${label}|${S.movie}`;
+      const ids = JSON.parse(localStorage.getItem(key) || '[]');
+      if (Array.isArray(ids) && ids.some(id => S.ds.kOf.has(id))) earlierStars = { key, ids };
+    }
+  } catch (e) { /* storage unavailable */ }
   updateSelPill();
 }
 function saveStars() {
@@ -253,9 +300,11 @@ function toggleStarSel() {
 }
 function renderStars() {
   const bar = $('#starBar'), ids = starredIds();
-  bar.classList.toggle('hidden', !ids.length);
+  const restore = earlierStars && S.ds && !S.tracking;
+  bar.classList.toggle('hidden', !ids.length && !restore);
   bar.innerHTML = ids.map((id) => `<button class="star-chip${S.sel.has(id) ? ' on' : ''}" data-id="${id}" title="Track ${id}: click to select, Shift/Ctrl-click to add or remove">★ ${id}</button>`).join('')
-    + (ids.length > 1 ? '<button class="star-chip all" data-id="all" title="Select all starred tracks">all ★</button>' : '');
+    + (ids.length > 1 ? '<button class="star-chip all" data-id="all" title="Select all starred tracks">all ★</button>' : '')
+    + (restore ? '<button class="star-chip" data-id="restore" title="Earlier stars were saved by run and movie name. Restore them here if they belong to this experiment.">Restore earlier stars</button>' : '');
 }
 // the pill's ✕ resets everything: selection and ROI outlines
 function clearSelAndRois() { S.rois = []; emit('rois'); setSel([]); }
@@ -436,7 +485,15 @@ function bindUI() {
   $('#btnStar').onclick = toggleStarSel;
   $('#starBar').addEventListener('click', (e) => {
     const b = e.target.closest('.star-chip'); if (!b) return;
-    if (b.dataset.id === 'all') setSel(starredIds(), 'replace');
+    if (b.dataset.id === 'restore' && earlierStars) {
+      try {
+        const ids = JSON.parse(localStorage.getItem(earlierStars.key) || '[]');
+        for (const id of ids) if (S.ds.kOf.has(id)) S.starred.add(id);
+        localStorage.setItem(starKey(), JSON.stringify([...S.starred]));
+        localStorage.removeItem(earlierStars.key);
+      } catch (e) { toast('Could not restore the saved stars', 'err'); }
+      earlierStars = null; updateSelPill();
+    } else if (b.dataset.id === 'all') setSel(starredIds(), 'replace');
     else emit('pickTrack', { id: Number(b.dataset.id), additive: e.shiftKey || e.ctrlKey || e.metaKey, source: 'star' });
   });
   $('#btnInvert').onclick = invertSel;
@@ -575,15 +632,22 @@ function setTool(t) {
 const TK = ['link_distance_px', 'gap_distance_px', 'max_frame_gap', 'angle_cost_deg', 'kalman_process_noise', 'kalman_measurement_noise', 'kalman_initial_velocity', 'min_track_length'];
 let tkDefaults = null;
 async function loadTrackingDefaults() {
-  if (tkDefaults) return;
-  $('#tkInfo').textContent = 'loading tracker defaults from pipeline.py…';
+  if (tkDefaults || !S.movie || !S.info) return;
+  const { run, movie, info } = S;
+  const request = movieRequest;
+  const current = () => request === movieRequest && info === S.info && run === S.run;
+  $('#tkRun').disabled = true;
+  $('#tkInfo').textContent = 'loading saved tracking settings…';
   try {
-    tkDefaults = await api('/api/tracking/defaults');
-    for (const k of TK) if (k in tkDefaults) $(`#tk_${k}`).value = tkDefaults[k];
-    $('#tkMethod').value = tkDefaults.method || 'lap';
+    const settings = await api(`/api/tracking/defaults?movie=${encodeURIComponent(movie)}`);
+    if (!current() || tkDefaults) return;
+    tkDefaults = { run, movie };
+    for (const k of TK) if (k in settings) $(`#tk_${k}`).value = settings[k];
+    $('#tkMethod').value = settings.method || 'lap';
+    $('#tkRun').disabled = !S.json;
     updateKalmanVisibility();
     updateTrackingUi();
-  } catch (e) { $('#tkInfo').textContent = `pipeline tracker unavailable: ${e.message}`; }
+  } catch (e) { if (current()) $('#tkInfo').textContent = `pipeline tracker unavailable: ${e.message}`; }
 }
 function updateKalmanVisibility() { $$('.kal').forEach((el) => el.classList.toggle('hidden', $('#tkMethod').value !== 'kalman')); }
 // ------------------------------------------------------------------ motion analysis
@@ -600,41 +664,86 @@ function updateMotionUi(motion) {
   const badge = $('#motionBadge'), info = $('#motionInfo'), run = $('#motionRun');
   badge.classList.toggle('hidden', !has && job.state !== 'running');
   badge.textContent = job.state === 'running' ? 'running…' : has ? 'on' : '';
-  run.disabled = job.state === 'running';
+  run.disabled = !!S.tracking || job.state === 'running';
   run.textContent = has ? 're-run motion analysis' : 'run motion analysis';
-  if (job.state === 'running') info.textContent = `Analysing motion… (${$('#motionStages').value ? 'about a minute' : 'about 10 seconds'})`;
+  if (S.tracking) info.textContent = 'Motion analysis uses the pipeline tracks. Reset to pipeline to view or fit their motion.';
+  else if (job.state === 'running') info.textContent = `Analysing motion… (${$('#motionStages').value ? 'about a minute' : 'about 10 seconds'})`;
   else if (job.state === 'error') info.textContent = `Motion analysis failed: ${job.message || ''}`;
-  else if (m.state === 'stale') info.textContent = 'The motion analysis is older than these localizations; run it again.';
+  else if (m.state === 'incomplete') info.textContent = 'The motion files are being saved or the last save was interrupted. Reload the movie or re-run motion analysis.';
+  else if (m.state === 'skipped') info.textContent = `No track met the minimum of ${s.min_points} valid ${s.coordinates} XYZ localizations. Motion fitting was skipped.`;
+  else if (m.stage_direction_stale) info.textContent = 'These stages were fitted using the old z direction. Re-run the ordered stage model to fit indentation and retraction in physical height.';
+  else if (m.pixel_size_stale) info.textContent = 'This fit used a different lateral pixel size. Re-run motion analysis to update speeds and refined positions.';
+  else if (m.state === 'stale') info.textContent = 'The motion analysis is older than these localizations. Run it again.';
   else if (s) {
-    const c = s.classes || {}, sw = s.switching_model, u = s.time_unit || 'frame';
+    const c = s.classes || {}, sw = s.switching_model, t = m.timing;
+    const timeBase = t?.time_unit === 'frame' ? 'Speeds are in µm/frame.'
+      : t?.time_unit === 's' ? 'Speeds are in µm/s.' : 'The saved motion time unit is unknown.';
+    const interval = t?.frame_interval_ms ? ` Frame interval ${t.frame_interval_ms} ms${t.interval_source ? ` (${t.interval_source})` : ''}.`
+      : t?.time_unit === 's' ? ' The fit did not record its frame interval.' : '';
+    const camera = t?.camera_interval_ms ? ` Camera interval ${t.camera_interval_ms} ms (${t.camera_interval_source}).` : '';
+    const rerun = t?.time_unit === 's' && t.frame_interval_ms == null
+      ? ' The interval entered below controls the next fit. Leaving it empty gives speeds in µm/frame.' : '';
+    const applied = (s.localization_error_scale_xyz || []).join(' / ');
+    const estimate = s.error_scale_estimation;
+    let errorInfo = `Localization error factors (X / Y / Z): ${applied}.`;
+    if (s.error_scale_source === 'given') errorInfo += ' Set manually.';
+    if (estimate?.tracks_used === 0) errorInfo += ' Too few consecutive observations to estimate these factors.';
+    if (estimate?.before_limits_xyz?.some(v => v < estimate.minimum || v > estimate.maximum)) {
+      errorInfo += ` Estimates before applying limits: ${estimate.before_limits_xyz.map(v => v.toFixed(2)).join(' / ')}.`;
+    }
     const over = s.stages
       ? `Stages ${s.stages.names.map((n, i) => `${i + 1}. ${n} (${s.stages.beads_entering[i]} beads)`).join(' → ')}; colour by “stage” to see them. `
       : sw ? `Beads start moving at ${(+sw.p_sm).toFixed(3)} and stop at ${(+sw.p_ms).toFixed(3)} per frame (a movement lasts ~${Math.round(sw.mean_moving_duration_frames)} frames). ` : '';
     info.textContent = `${s.tracks} tracks: ${c.directed || 0} directed, ${c.confined || 0} confined, ${c.brownian || 0} Brownian (α = ${s.alpha}). `
-      + over + `Localization errors scaled ×${(s.localization_error_scale_xyz || []).join(' / ')} (x / y / z) from the data. Units: per ${u}.`;
+      + over + `${errorInfo} ${timeBase}${interval}${camera}${rerun}`;
   } else info.textContent = 'Not yet analysed for this movie.';
 }
-let motionTimer = null;
 async function runMotion() {
-  if (!S.movie) return;
-  const dt = parseFloat($('#motionDt').value);
+  if (!S.movie || S.tracking) return;
+  const { movie, info } = S;
+  const request = movieRequest;
+  const interval = $('#motionDt');
+  const dt = interval.valueAsNumber;
+  if (interval.validity.badInput || (interval.value && !(Number.isFinite(dt) && dt > 0))) {
+    toast('Enter a positive repetition interval in milliseconds or leave it empty.', 'err');
+    return;
+  }
+  const path = `/api/movie/${encodeURIComponent(movie)}/motion`;
+  $('#motionRun').disabled = true;
   try {
-    const r = await post(`/api/movie/${encodeURIComponent(S.movie)}/motion`, { frame_interval_ms: dt > 0 ? dt : null, stages: $('#motionStages').value || null });
+    const r = await post(path, { frame_interval_ms: dt > 0 ? dt : null, stages: $('#motionStages').value || null });
+    if (S.info !== info || request !== movieRequest) return;
+    info.motion = r;
     updateMotionUi(r);
-    const movie = S.movie;
-    clearTimeout(motionTimer);
-    const task = startTask('motion analysis');   // a separate process: no fraction, a moving bar
-    const poll = async () => {
-      if (S.movie !== movie) { task.done(); return; }
-      const st = await api(`/api/movie/${encodeURIComponent(movie)}/motion`).catch(() => null);
-      if (st && st.job && st.job.state === 'running') { updateMotionUi(st); motionTimer = setTimeout(poll, 3000); return; }
-      task.done();
-      if (st && st.job && st.job.state === 'error') { updateMotionUi(st); toast('Motion analysis failed', 'err'); return; }
-      toast('Motion analysis finished', 'ok');
-      await loadMovie(movie);   // reload the localizations with the motion columns
-    };
-    motionTimer = setTimeout(poll, 3000);
-  } catch (e) { toast(`Motion analysis: ${e.message}`, 'err'); }
+    await followMotion(request, movie, info);
+  } catch (e) {
+    if (S.info === info && request === movieRequest) {
+      $('#motionRun').disabled = !!S.tracking; toast(`Motion analysis: ${e.message}`, 'err');
+    }
+  }
+}
+
+async function followMotion(request, movie, info) {
+  const path = withRun(`/api/movie/${encodeURIComponent(movie)}/motion`);
+  const current = () => S.info === info && request === movieRequest;
+  const task = startTask('motion analysis');
+  try {
+    while (info.motion.job?.state === 'running') {
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      if (!current()) return;
+      const st = await api(path);
+      if (!current()) return;
+      info.motion = st;
+      updateMotionUi(st);
+    }
+    const skipped = info.motion.job?.state === 'skipped';
+    if (!skipped && info.motion.job?.state !== 'done') throw new Error(info.motion.job?.message || 'Motion job status unavailable');
+    toast(skipped ? 'Motion fit skipped because no tracks qualified.' : 'Motion analysis finished', skipped ? 'info' : 'ok');
+    if (S.tracking) info.reloadAfterTracking = true;
+    else await loadMovie(movie);
+  } catch (e) {
+    if (current()) { $('#motionRun').disabled = !!S.tracking; toast(`Motion analysis: ${e.message}`, 'err'); }
+  } finally { task.done(); }
 }
 
 function updateTrackingUi() {
@@ -642,37 +751,48 @@ function updateTrackingUi() {
   $('#tkReset').disabled = !S.tracking;
   if (S.tracking) {
     const s = S.tracking.summary;
-    $('#tkInfo').textContent = `${s.method}: ${s.n_tracks} tracks ≥ min length (${s.n_full_length} full-length, median ${s.median_length}) · ${s.n_short_tracks} short tracks (${s.n_short_localizations} loc) set aside · ${s.elapsed_s} s`;
+    $('#tkInfo').textContent = `${s.method}: ${s.n_tracks} tracks ≥ min length (${s.n_full_length ?? 'unknown'} full-length, median ${s.median_length}) · ${s.n_short_tracks} short tracks (${s.n_short_localizations} loc) set aside · ${s.elapsed_s} s`;
   } else if (tkDefaults) $('#tkInfo').textContent = 'using the pipeline’s track numbers';
   updateBadges();
 }
 async function runRetrack() {
   if (!S.movie || !S.json) return;
-  const body = { method: $('#tkMethod').value };
+  const request = ++retrackRequest;
+  const { run, movie, json } = S;
+  const id = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  const body = { method: $('#tkMethod').value, retrack_id: id, localization_version: json.table_version };
   for (const k of TK) { const v = parseFloat($(`#tk_${k}`).value); if (Number.isFinite(v)) body[k] = v; }
   $('#tkRun').disabled = true;
-  busy(`re-linking with ${body.method}`);
+  const task = startTask(`re-linking with ${body.method}`);
   try {
     const t0 = performance.now();
-    const r = await post(`/api/movie/${encodeURIComponent(S.movie)}/retrack`, body);
-    S.tracking = { summary: r.summary, params: body, ids: r.track_number, short: r.short };
+    const r = await post(`/api/movie/${encodeURIComponent(movie)}/retrack`, body);
+    if (request !== retrackRequest || S.run !== run || S.json !== json) return;
+    S.tracking = { id, summary: r.summary, params: body, ids: r.track_number, short: r.short };
     const t1 = performance.now();
     rebuildAfterTracking();
     const s = r.summary;
-    toast(`Re-tracked (${s.method}): ${s.n_tracks} tracks, ${s.n_full_length} full-length, median ${s.median_length} · server ${s.elapsed_s} s, total ${((performance.now() - t0) / 1000).toFixed(1)} s (client rebuild ${(performance.now() - t1).toFixed(0)} ms)`, 'ok', 8000);
-  } catch (e) { toast(`Re-tracking failed: ${e.message}`, 'err', 10000); }
-  finally { busy(null); $('#tkRun').disabled = false; }
+    toast(`Re-tracked (${s.method}): ${s.n_tracks} tracks, ${s.n_full_length ?? 'unknown'} full-length, median ${s.median_length} · server ${s.elapsed_s} s, total ${((performance.now() - t0) / 1000).toFixed(1)} s (client rebuild ${(performance.now() - t1).toFixed(0)} ms)`, 'ok', 8000);
+  } catch (e) { if (request === retrackRequest) toast(`Re-tracking failed: ${e.message}`, 'err', 10000); }
+  finally { task.done(); if (request === retrackRequest) $('#tkRun').disabled = false; }
 }
 async function resetTracking() {
   if (!S.tracking) return;
-  try { await post(`/api/movie/${encodeURIComponent(S.movie)}/retrack`, { method: 'reset' }); } catch (e) { /* server state is advisory */ }
+  retrackRequest++;
+  post(`/api/movie/${encodeURIComponent(S.movie)}/retrack`, { method: 'reset', retrack_id: S.tracking.id })
+    .catch(() => {});   // unused server assignments also expire from the cache
   S.tracking = null;
-  rebuildAfterTracking();
+  $('#tkRun').disabled = false;
+  if (S.info?.reloadAfterTracking) await loadMovie(S.movie);
+  else rebuildAfterTracking();
   toast('Back to pipeline tracks', 'ok');
 }
 function rebuildAfterTracking() {
   S.sel = new Set();
   buildMain();
+  syncFilterInputs();
+  updateCoordControls();
+  updateMotionUi(S.info?.motion);
   recompute(false);
   updateTrackingUi();
   emit('data'); emit('selection'); emit('frame');
@@ -681,32 +801,45 @@ function rebuildAfterTracking() {
 // ------------------------------------------------------------------ export
 async function doExport(label, dsRows, useFilters = S.exportApplyFilters, serverRows = false) {
   if (!S.ds || !dsRows.length) return toast('Nothing to export', 'err');
+  const run = S.run;
   const rows = serverRows ? dsRows : dsRows.map((r) => origRow(S.ds, r));
   $('#exInfo').textContent = 'exporting…';
   const task = startTask(`export (${label}, ${rows.length.toLocaleString()} rows)`);
   try {
     const body = {
-      movie: S.movie, label, rows, coordinates: S.coords,
+      movie: S.movie, label, rows, coordinates: S.coords, pixel_size_um: PX_UM,
+      localization_version: S.json.table_version, drift_version: S.drift?.table_version ?? null,
       tracking: S.tracking ? 'retrack' : 'pipeline',
+      retrack_id: S.tracking?.id,
       filters: useFilters ? S.filters : null, selection: Array.from(S.sel), rois: S.rois,
     };
     const r = await post('/api/export', body);
     $('#exInfo').textContent = `${r.rows} rows · ${r.tracks} tracks → ${r.csv} (+ .mat)`;
     toast(`Exported ${r.rows} rows (${r.tracks} tracks)\n${r.csv}\n${r.mat}`, 'ok', 7000);
-    downloadUrl(r.csv_url, r.stem + '.csv');
+    downloadUrl(withRun(r.csv_url, run), r.stem + '.csv');
   } catch (e) { $('#exInfo').textContent = ''; toast(`Export failed: ${e.message}`, 'err', 8000); } finally { task.done(); }
 }
 
 async function exportRois() {
   if (!S.rois.length) return toast('No ROIs drawn', 'err');
+  const common = key => S.rois.every(r => r[key] === S.rois[0][key]) ? S.rois[0][key] : null;
+  const stabilized = common('stabilized');
   const payload = {
-    movie: S.movie, pixel_size_um: PX_UM,
-    coordinates: S.stab ? 'one-based image pixels of the stabilized (drift-shifted) frames' : 'one-based image pixels (same frame as CSV xMean/yMean)',
-    stabilized: S.stab, frame: S.frame, roi_mode: S.roiMode, rois: S.rois, selected_tracks: Array.from(S.sel),
+    movie: S.movie, pixel_size_um: PX_UM, movie_version: S.info?.source_version,
+    localization_version: S.json?.table_version, drift_version: S.drift?.table_version ?? null,
+    camera_calibration: S.info?.camera_calibration || undefined,
+    coordinates: stabilized === null ? 'one-based image pixels in the coordinate system recorded for each ROI'
+      : stabilized ? 'one-based image pixels of the stabilized (drift-shifted) frames' : 'one-based image pixels (same frame as CSV xMean/yMean)',
+    stabilized, frame: common('frame'), roi_mode: common('roi_mode'), rois: S.rois, selected_tracks: Array.from(S.sel),
+    view_at_export: { frame: S.frame, stabilized: S.stab, roi_mode: S.roiMode },
     tracking: S.tracking ? S.tracking.summary : 'pipeline',
   };
-  downloadBlob(new Blob([JSON.stringify(payload, null, 1)], { type: 'application/json' }), `${S.movie}_rois.json`);
-  try { const r = await post('/api/export_roi', payload); toast(`ROIs saved: ${r.json}`, 'ok'); }
+  const run = S.run;
+  try {
+    const r = await post('/api/export_roi', payload);
+    downloadUrl(withRun(r.url, run), `${payload.movie}_rois.json`);
+    toast(`ROIs saved: ${r.json}`, 'ok');
+  }
   catch (e) { toast(`ROI save failed: ${e.message}`, 'err'); }
 }
 
@@ -724,9 +857,11 @@ function onKey(e) {
 
 // ------------------------------------------------------------------ runs (result sets)
 const escHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const STATE_NOTE = { running: 'running', error: 'failed', cancelled: 'cancelled' };
+const STATE_NOTE = { running: 'running', error: 'failed', cancelled: 'cancelled', converting: 'updating coordinates',
+  invalid: 'unreadable run information' };
 function runTip(r) {
   if (!r) return 'Result set (analysis run)';
+  if (r.metadata_error) return `${r.path}\n${r.metadata_error}`;
   return `${r.path}\n${r.date}${r.pixel_size_um ? ` · ${r.pixel_size_um} µm/px` : ''}\nmovies: ${r.movies.join(', ') || '—'}`;
 }
 async function refreshRuns() {
@@ -735,12 +870,15 @@ async function refreshRuns() {
   if (!S.run) S.run = active;
   const sel = $('#runSel');
   // rebuilding the list while it is open would close it
-  if (document.activeElement !== sel && !runs.some((r) => r.complete)) {
+  if (document.activeElement !== sel && !runs.some((r) => r.complete || r.state === 'invalid')) {
     sel.innerHTML = '<option value="" disabled selected>no analyses yet</option>';   // new installation
   } else if (document.activeElement !== sel) {
+    const labelCounts = new Map();
+    for (const { label } of runs) labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
     sel.innerHTML = runs.map((r) => {
       const note = !r.complete ? (STATE_NOTE[r.state] || 'no results') : (r.state && r.state !== 'done' ? STATE_NOTE[r.state] : '');
-      return `<option value="${escHtml(r.id)}" ${r.complete ? '' : 'disabled'} title="${escHtml(runTip(r))}">${escHtml(r.label)}${note ? ` (${note})` : ''}</option>`;
+      const label = labelCounts.get(r.label) === 1 ? r.label : r.path;
+      return `<option value="${escHtml(r.id)}" ${r.complete ? '' : 'disabled'} title="${escHtml(runTip(r))}">${escHtml(label)}${note ? ` (${note})` : ''}</option>`;
     }).join('');
     sel.value = S.run;
   }
@@ -757,42 +895,46 @@ async function syncRun() {
   try { await refreshRuns(); } catch (e) { console.warn('runs list unavailable', e); } finally { syncing = false; }
 }
 
+let runRequest = 0;
 async function selectRun(id) {
+  const request = ++runRequest;
   if (!id || id === S.run) { $('#runSel').value = S.run; return; }
-  busy('switching result set');
+  const task = startTask('switching result set');
   try {
     await post('/api/runs/select', { id });   // also the default for pages opened later
+    if (request === runRequest) await loadRun(id, request);
   } catch (e) {
+    if (request !== runRequest) return;
     toast(`Cannot open ${id}: ${e.message}`, 'err', 8000);
     $('#runSel').value = S.run;
-    busy(null);
-    return;
-  }
-  busy(null);
-  S.run = id;
-  await loadRun();
+  } finally { task.done(); }
 }
 
 // (re)load the movie list of the active run, then its first movie
-async function loadRun() {
+async function loadRun(id = S.run, request = ++runRequest) {
   S.playing = false; updatePlayBtn();
-  const { movies, results, run } = await api('/api/movies');
+  const { movies, results, run } = await api(withRun('/api/movies', id));
+  if (request !== runRequest) return;
+  movieRequest++;
+  retrackRequest++;
   S.movies = movies; S.run = run;
-  S.movie = null;   // no frame requests for the previous run's movie name
+  S.movie = null; S.info = null; S.json = null; S.ds = null; S.F = null; S.drift = null; S.rej = null; S.shortDs = null;
   S.tracking = null; S.sel = new Set(); S.rois = [];
   S.filters = { minLen: 1, zMin: null, zMax: null, validOnly: false, recovered: 'all', fStart: 1, fEnd: 1, minBright: 0, motion: 'all' };
   syncFilterInputs();
   M.clearFrames();
   const sel = $('#movieSel');
-  sel.innerHTML = movies.map((m) => `<option value="${escHtml(m.name)}" ${m.available ? '' : 'disabled'}>${escHtml(m.name)}${m.localizations ? '' : ' (no CSV)'}</option>`).join('');
+  sel.innerHTML = movies.map((m) => {
+    const note = m.localizations ? (m.available ? '' : ' (tracks only)') : ' (no CSV)';
+    return `<option value="${escHtml(m.name)}" ${m.available || m.localizations ? '' : 'disabled'}>${escHtml(m.name)}${note}</option>`;
+  }).join('');
   document.title = `DH-Tracker — ${results.split(/[\\/]/).slice(-1)[0]}`;
   $('#dataInfo').title = results;
   refreshRuns().catch((e) => console.warn('runs list unavailable', e));
   $('#emptyState').classList.add('hidden');
-  const first = movies.find((m) => m.available && m.localizations) || movies.find((m) => m.available);
+  const first = movies.find((m) => m.available && m.localizations) || movies.find((m) => m.localizations) || movies.find((m) => m.available);
   if (first) { sel.value = first.name; await loadMovie(first.name); }
   else {
-    S.movie = null; S.info = null; S.json = null; S.ds = null; S.F = null; S.drift = null; S.rej = null; S.shortDs = null;
     updateCoordControls(); updateTrackingUi(); updateBadges();
     emit('data'); emit('selection'); emit('frame');
     if (!movies.length) {          // e.g. a new installation: nothing analysed yet

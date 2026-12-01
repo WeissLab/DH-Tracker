@@ -20,13 +20,13 @@ Finds fluorescent beads imaged through a double-helix point spread function (DH-
 
 ## Setting up on a new computer (Windows, once)
 
-**Easiest:** download `Install DH-Tracker.bat` from https://github.com/WeissLab/DH-Tracker (open it, **Download raw file**) and double-click it. It asks for an install folder (default `Documents\DH-Tracker`), downloads the newest version there, offers Miniconda (winget) if there is no conda, and runs steps 3–4 below. The installed copy remembers its version (`version.txt`); `Start DH-Tracker.bat` then checks GitHub (at most 5 s, skipped offline) and offers to update, replacing only the program files (results, calibration caches and settings are kept; the setup runs again only when `requirements.txt` changed). The logic is in `install.ps1`.
+**Easiest:** download `Install DH-Tracker.bat` from https://github.com/WeissLab/DH-Tracker (open it, **Download raw file**) and double-click it. It asks for an install folder (default `Documents\DH-Tracker`), downloads the newest version there, offers Miniconda (winget) if there is no conda, and runs steps 3–4 below. The installed copy remembers its version (`version.txt`); `Start DH-Tracker.bat` then checks GitHub (at most 5 s, skipped offline) and offers to update, replacing only the program files (results, calibration caches and settings are kept; setup runs again if `requirements.txt` changed or the previous setup was interrupted). The logic is in `install.ps1`.
 
 By hand:
 
 1. Get the project folder (the folder holding `Start DH-Tracker.bat` and `DHPSF_pipeline/`): on https://github.com/WeissLab/DH-Tracker, **Code › Download ZIP**, then unzip it anywhere (or copy the folder from another computer). The TIFF files can be anywhere on the computer (any drive, including network drives); you pick them in the app and they are only read, never changed or copied.
 2. Install Miniconda (free, from the Anaconda website; the default options are fine).
-3. Double-click **`Setup DH-Tracker.bat`** in the project folder. It finds Miniconda, creates the environment `dh-tracker` with the exact package versions in `requirements.txt` (about 1 GB, a few minutes, needs internet), and runs the 68 tests. Two folder dialogs then ask where your movies are and where results should be saved (Cancel for the second: `Documents\DH-Tracker results`). It ends with "Ready" (details in `setup_log.txt`). Running it again only checks and repairs an existing setup.
+3. Double-click **`Setup DH-Tracker.bat`** in the project folder. It finds Miniconda, creates the environment `dh-tracker` with the exact package versions in `requirements.txt` (about 1 GB, a few minutes, needs internet), and runs the regression tests. Two folder dialogs then ask where your movies are and where results should be saved (Cancel for the second: `Documents\DH-Tracker results`). It ends with "Ready" (details in `setup_log.txt`). Setup remembers the interpreter that passed the tests. To select a different named conda environment, set `DHPSF_ENV` before running Setup.
 
    The same by hand, in an **Anaconda Prompt** from the project folder:
    ```bat
@@ -34,7 +34,7 @@ By hand:
    conda activate dh-tracker
    pip install -r DHPSF_pipeline\requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
    cd DHPSF_pipeline
-   python -m unittest test_pipeline test_track_analysis explorer.test_explorer
+   python -m unittest test_pipeline test_track_analysis test_result_migration explorer.test_explorer
    ```
 4. Optional: MATLAB, only to also write native MATLAB tables (`*_localizations.mat`); without it the CSV and MAT outputs are written as usual.
 
@@ -42,7 +42,7 @@ After that, double-click `Start DH-Tracker.bat` whenever you want to use it (bel
 
 ## Quick start: one calibration + one movie
 
-Double-click **`Start DH-Tracker.bat`** in the project folder. It finds Python, starts the explorer and opens it in your browser; if the explorer is already running, it just opens it. Keep its window open while you work. Then click **New analysis**, pick the calibration z-stack and the movie(s), check the magnification, and press Start.
+Double-click **`Start DH-Tracker.bat`** in the project folder. It finds Python, starts the explorer and opens it in your browser; it reopens an Explorer from this installation if one is already running. When another application is using port 8765, the launcher selects an available port through 8774. Keep its window open while you work. Then click **New analysis**, pick the calibration z-stack and the movie(s), check the magnification, and press Start.
 
 Or without the browser, from an Anaconda Prompt in the project folder:
 
@@ -53,10 +53,12 @@ python DHPSF_pipeline\analyze.py CALIBRATION.tif MOVIE.tif
 
 `analyze.py` fills in everything else (see its `--help`; `--inspect FILE` shows what it infers):
 - **Pixel size:** from "10x" (0.63 µm) or "20x" (0.325 µm) in the file or folder name, unless `--pixel-size` is given.
-- **z step:** the stage speed in the calibration's file name (e.g. `25ums`) × the frame interval in its Micro-Manager metadata (40 ms → 1.0 µm). If the name has no stage speed, give it with `--z-step` (New analysis asks for it); the run never assumes a value, because a wrong z step scales every z.
+- **Z step** uses the stage speed in the acquisition name (e.g. `25ums`) and the programmed interval in its Micro-Manager metadata (40 ms gives 1.0 µm). ImageJ time labels identify the original acquisition even after a rename. For a calibration retaining every second source frame, the step is twice the original. Irregularly spaced planes cannot define a single z step. Use a uniformly spaced calibration, and supply `--z-step` if its physical spacing is known but the metadata are missing.
 - **z = 0:** where the lobes are horizontal or vertical, whichever the stack's middle plane is closer to.
 - **z sign:** z is height, positive upwards, toward the indenter (which comes from above), so an indentation moves beads to negative z: on the 10× 5 ms movie, Δz ≈ −16 to −23 µm under the indenter. The calibration stack index runs the other way (down into the sample), so the calibration is fitted in stack coordinates and converted once (`pipeline.to_lab_z`). `run_info.json`, `summary.json` and the payload metadata record `z_convention: "up"`.
   - Result folders written before 27 Sep 2026 reported z along the stack, with the opposite sign. `python tools/convert_z_up.py FOLDER` converts one in place (every z column, the drift, the motion outputs, the calibration, the summaries and the exports; a copy of each changed file is kept in `FOLDER/_z_stack_backup/`). The explorer also flips such folders when loading them.
+  - For archived results, both `convert_z_up.py` and `rereference_drift.py` accept `--dry-run`. Both stage the new files before publishing them. Rerun the command after an interruption. Keep Explorer CSV/MAT pairs together so the converters can read each export's movie, z convention and coordinate choices. If native MATLAB tables were deferred, rerun with MATLAB available to regenerate them.
+  - Ordered indentation stages use physical height. The motion analysis handles older stack-z runs directly and writes velocity and Kalman shifts in the source table's convention. The explorer marks older directional stage fits that need recomputation as stale.
 - **z range:** ±75 µm for 10×, the full calibrated range otherwise (`--z-range`).
 - **Crop position and sensor size:** from the Micro-Manager metadata embedded in the TIFF (or a `*_metadata.txt` next to it), otherwise centred on a 2048-px sensor.
 - **Objectives must match:** if the names of the calibration and a movie suggest different objectives, the run stops with an explanation.
@@ -75,7 +77,7 @@ python DHPSF_pipeline\analyze.py CALIBRATION.tif MOVIE.tif
 
 ```bat
 python pipeline.py --calibration CAL.tif --movie NAME=MOVIE.tif --pixel-size 0.63 --z-step 1 --output runs\my_run --workers 16
-python -m unittest test_pipeline test_track_analysis explorer.test_explorer
+python -m unittest test_pipeline test_track_analysis test_result_migration explorer.test_explorer
 python tools\validate_results.py --results runs\my_run
 python tools\benchmark_injection.py --results runs\my_run      # recall benchmark
 python explorer\app.py                                          # the explorer without the launcher
@@ -84,26 +86,31 @@ python explorer\app.py                                          # the explorer w
 Without `--output`, `pipeline.py` writes to a new folder in the results folder. Dependencies (exact versions in `requirements.txt`): NumPy, SciPy, tifffile, networkx, matplotlib, Pillow, PyTorch (CPU build);
 MATLAB for the native table export (`--no-matlab` skips it; then run
 `export_tables('PATH/TO/RUN')` in MATLAB). Inputs are
-read-only. Per-frame fit caches let interrupted runs resume; when the input, the per-frame
-fitting settings or the calibration change, the stale cache is refitted automatically.
+read-only. Per-frame fit caches let interrupted runs resume. A damaged frame is refitted
+individually. Changing the input, fitting settings, calibration curve or field map rebuilds
+the affected cache. Movie caches saved before the full calibration curve was included in the
+cache signature are rebuilt the next time the pipeline fits that movie in the same output folder.
+Camera-assisted fits saved before dark-offset correction of the detection, fitting and photometry images are rebuilt on reuse. Caches saved before the per-row residual-unit flag are also rebuilt once.
+Frame caches include the source file's identity so replacing a TIFF with another of the same size and timestamp triggers a refit. Older caches without that identity are rebuilt once.
+`--calibration-only` writes the calibration and its diagnostic plot using the supplied z-stack alone.
+When reusing a results folder, the current movie list in `run_info.json` controls Explorer, motion analysis, validation and native MATLAB export. Each completed refit preserves the prior native MATLAB table in `previous_native/`. Its relative path appears in the movie record, including when the new run skips MATLAB.
 `--config settings.json` overrides any `Config` field, e.g. `{"tracker": "kalman",
 "min_track_length": 5}`; `--movie-config` does the same for the movies only (e.g. dim-data
 settings) and `--calibration-cache DIR` shares a calibration's fit cache between runs.
+Within a movie configuration file, `{"per_movie":{"beads":{"pixel_size_um":0.63}}}` assigns a lateral scale to the movie named `beads`. Its motion fit, Explorer coordinates and physical exports all use that scale. An explicit `--offset beads=X,Y` sets both its field-map and camera-map origin.
 
-Every frame is fitted independently. No coordinate is averaged over time. Time is
-used only to (a) link localizations into tracks, (b) predict where a missed bead
-should be and refit it there, and (c) reject tracks too short to be real.
+The optical fit estimates each position from one frame. Neighbouring frames help identify candidate lobes and predict where to search for a missing bead. The motion analysis also exports Kalman-refined positions, which use observations from across each track.
 
 ## Running a new data set (new movie + new calibration)
 
 You need:
 1. **A calibration z-stack.** Beads imaged with the same optics (same objective, phase mask and alignment), one plane per z step.
-2. **The movie(s)**, as TIFF stacks. OME/Micro-Manager files that cannot be memory-mapped are read page by page.
+2. **The movie(s)**, as grayscale TIFF stacks. The pipeline and explorer use the first image series. A single image is one frame. A stack can have one sequence of frames or calibration planes, plus singleton dimensions. For multi-channel files, or files containing both time points and z planes, export the desired channel and sequence first. Compressed stacks are read one TIFF page at a time.
 3. **Four numbers:**
    - pixel size in µm;
    - z step between calibration planes;
    - camera width in pixels (sensor size);
-   - for cropped images, where the crop sits on the sensor. The default assumes a crop centred on the sensor. For Micro-Manager this is the `ROI` entry in `*_metadata.txt`.
+   - for cropped images, where the crop sits on the sensor. DH-Tracker uses the Micro-Manager ROI when its width and height match the image. It assumes a centred crop when that information is missing. Use `--offset` to specify the measured position.
 
 The easiest way is New analysis in the explorer, or `analyze.py`, which work all of this out. With `pipeline.py` directly, use a new `--output` folder for every calibration + movie combination. Example: 10× movie with the matching 10 ms calibration (the calibration is a centred 1024² crop; 25 µm/s at 0.04 s per frame = 1 µm per plane):
 
@@ -116,8 +123,8 @@ python DHPSF_pipeline/pipeline.py `
 ```
 
 `--movie` can be repeated; without `NAME=` the file name is used. Use
-`--offset calibration=512,512` or `--offset NAME=X,Y` when a crop is not centred.
-Before the first run, `tools/separation_profile.py MOVIE.tif --out profile.png` finds all spots on a few frames and histograms the distances between similarly bright spots (a pair-correlation / Ripley-type profile). It reports the characteristic lobe separation, overall and per field tile, without any calibration. Examples:
+`--offset calibration=512,512` overrides the scan origin. Use `--offset NAME=X,Y` for a movie or `--offset movie:calibration=X,Y` for a movie named `calibration`.
+Before the first run, `tools/separation_profile.py MOVIE.tif --out profile.png` measures distances between similarly bright spots on a few frames. It reports an overall lobe-separation peak and one per field tile when the measurements support them. Add `--camera camera.npz` to apply the dark map during spot detection. An empty profile gives no separation estimate. Examples:
 - 20× collagen: 16.8 px overall, 15.8–17.8 px across tiles.
 - 10× 5 ms: a uniform 16.8 px.
 
@@ -169,7 +176,7 @@ Problems found on the real movies and with the injection benchmark (below), and 
    - Where the image is clearly noisier than the frame as a whole, the threshold rises in proportion (`local_noise_tile_px` = 32, `local_noise_min_ratio` = 2): per 32-px tile, the noise is the robust SD (MAD) of vertical second differences, which cancel the smooth lobes and background. Tiles at least 2× noisier than the frame keep that ratio, all others 1, and the map is interpolated to every pixel. Without it, a noisy region gave hundreds of noise peaks that chained into fit windows of 40–90 Gaussians (on noisy planted test beads: 427–489 s per frame, now 23–30 s, with more beads found). Around bright beads and cells the ratio stays below 2, so real frames are unaffected (about 1 bead in 1000 changed).
 2. **Grouping:** peaks joined by plausible pair edges (DoG ratio ≤ 8) form groups. In movies, an edge must fit the calibrated lobe separation at that angle, plus the movie's field map, within `sep_gate_px` + `prune_slack_px` = 6.5 px (`calibration_pruning`). The calibration pass, which has no curve yet, accepts any 7–27 px. On the 10× movies this kept the same detections and made localization 1.2–1.4× faster. Groups whose windows overlap are merged. Windows with more than 24 Gaussians are split recursively into overlapping sub-windows, and each keeps only pairs whose midpoint lies in its own core.
 3. **Joint fit:** all peaks in a window are fitted as free symmetric Gaussians (amplitude, centre ±3 px, σ 0.8–5 px) plus an affine background, by bounded least squares with an analytic Jacobian. Windows with more than 40 parameters use a sparse Jacobian (each Gaussian only within 4σmax of its seed) and the iterative LSMR step. This gives identical results and is 2–2.5× faster on crowded or noisy planes; the dense SVD step was the bottleneck.
-   - **Merged lobes:** a lobe more than 1.35× wider than the window's other lobes may be two lobes of neighbouring beads. It is replaced by two Gaussians along its long axis and only its neighbourhood is refitted (the lobes within 15 px; the rest of the window held fixed), at most 6 attempts per window; the split is kept if it pairs more lobes or lowers the total pairing cost. Refitting the whole window per attempt gave the same results but took up to a third of the run time on 20× frames.
+   - **Merged lobes.** A lobe more than 1.35× wider than its neighbours may contain light from two beads. The fitter tries two Gaussians along its long axis and refits the lobes within 15 px. It makes up to six attempts per window and keeps a split if it pairs more lobes or lowers the total pairing cost. More distant lobes stay fixed. Their light still contributes to the camera likelihood and to the brightness used to estimate least-squares position uncertainty.
 4. **Pairing:** maximum-weight matching of usable lobes (not at a bound, amplitude ≥ 4 × camera noise SD). Cost = (log ratio / 0.5)² + (Δσ / 0.6)² + (separation residual / 1 px)². The separation residual is measured against the calibrated separation at that angle plus the movie's field offset. Hard gates: separation 9–27 px, ratio ≤ 4, |separation residual| ≤ 3.5 px, cost ≤ 25.
    - **Dim data** (the automatic dim-data settings, e.g. 1 ms):
      - Pairs are accepted on their matched-filter SNR, √(π(A₁²σ₁² + A₂²σ₂²)) / noise ≥ `min_pair_snr` = 10, which uses the light of both lobes. Each lobe then needs only 1 × noise.
@@ -248,10 +255,29 @@ The models are implemented here independently as Kalman filters, which give the 
 
 Outputs:
 - `{movie}_track_motion.csv` (per track): class, ρ values, D, speeds, confinement, frames moving, first and last moving frame, speed while moving; with `--stages`, the frame each stage was entered (`stage2_indent_from`, …; −1 if never) and `frames_other_moving`.
+- If no track meets the minimum number of valid XYZ positions, the motion summary records the skipped fit and its threshold. A previous fit's CSVs and summary move together to the `previous_fit_folder` listed in the summary, under `previous_motion/`. The Explorer continues to show the localizations and omits motion values for the skipped fit.
 - `{movie}_motion_states.csv` (per localization): P(moving), the velocity estimate, and the refined-position shift (`refine_dx_px, refine_dy_px, refine_dz_um`) with its SD (`refined_sd_x_px, refined_sd_y_px, refined_sd_z_um`); with `--stages`, the `stage` label (1-based; K+1 = other moving), each stage's probability `p_stage1…` (side trips included) and `p_other`. P(moving) is then the probability of the moving stages plus other moving.
 - `track_motion_summary.json`: counts, error scales, and the fitted switching model or (with `--stages`) the stage parameters, the fraction of localizations in each stage and the number of beads entering it.
 
-Units are per frame, or per second with `--frame-interval MS`; the movies do not record their frame interval.
+For a batch, each movie needs at least one track with enough valid XYZ observations
+(`--min-points`, default 10). Movies below that threshold are listed as skipped in the
+console and, for pipeline runs, in `summary.json`. The batch continues with the other
+movies. A skipped fit preserves the movie's last completed motion output.
+
+The automatic error estimate uses consecutive triples of observations from each eligible track.
+The motion summary records how many tracks contributed, the estimates before applying limits,
+and the X, Y and Z factors actually used. The default range is 0.5–4. For a sensitivity check on
+the same localizations, `track_analysis.py` accepts `--max-error-scale` to change the upper
+limit. Run comparisons in separate result folders to retain both sets of motion outputs.
+Increasing the limit lets the smoother discount observations with underestimated errors. A
+displacement lasting one frame can disappear from the refined trajectory. Inspect the
+jitter-corrected positions before and after refinement when interpreting a brief event.
+
+By default, speeds are in µm/frame and diffusion is in µm²/frame. In **New analysis → Motion timing**, select **Each movie’s timestamps** (`--movie-timing recorded`) to report µm/s and µm²/s using the mean timestamp interval for each TIFF. ImageJ crops use the timestamps of the retained source frames. Select **Timestamps or Lyndsey’s estimate** (`--movie-timing lyndsey`) to also allow an exposure + 5 ms estimate for her labelled 1024 × 1024 crops without matching timestamp files. The tracker reads exposure from the original acquisition name in the labels and accounts for regular frame subsampling. An irregular selection cannot use this estimate. The saved run information records each interval, its source and the frame evidence. If timing is unavailable for a selected movie, choose per-frame units or supply a known interval.
+
+For movies with the same known interval, use **Enter a shared interval** or `--frame-interval MS`. To repeat a motion fit with the intervals saved by the pipeline, use `python track_analysis.py RESULTS_DIR --use-run-timing`.
+
+For Lyndsey’s four 2048 × 2048 indentation movies at 10 ms exposure, source frames 30–100 span 1,441 ms, or **20.586 ms/frame**. For the three 1024 × 1024 movies the working estimates are **6, 10 and 15 ms/frame** at 1, 5 and 10 ms exposure. The corresponding dark recordings averaged 6.317, 10.312 and 15.317 ms/frame.
 
 ## Outputs and coordinate conventions
 
@@ -264,12 +290,12 @@ Units are per frame, or per second with `--frame-interval MS`; the movies do not
 `*_rejected.csv` holds transient tracks in the same format. `*_payload.mat` are
 interchange matrices, not tables.
 
-XY are **one-based pixels**, X right, Y down; the pixel size is in `run_info.json` (0.325 µm at 20×, 0.63 µm at 10×). Frames and tracks start at 1.
+XY are **one-based pixels**, X right and Y down. Each movie's entry in `run_info.json` records its lateral pixel size, axial scale and sensor width. Lyndsey's lateral scales are 0.325 µm at 20× and 0.63 µm at 10×. Frames and tracks start at 1.
 Lobe labels are canonical (connecting vector has nonnegative Y; angle =
 `mod(atan2d(y2-y1,x2-x1),180)`, clockwise on a Y-down display). z is in stage-step units relative to the calibration plane where the lobes are horizontal (or vertical; `summary.json` → `z_zero` gives the plane). By default no refractive-index (focal-shift) correction is applied. With an air objective imaging a watery sample the focus moves farther in the sample than the stage moves, so `--true-depth` (analyze.py) or the **Report true depth** box in New analysis multiplies all exported z values by 1.33. This is the paraxial water/air index ratio; it is slightly larger at high NA, and `--axial-scale F` sets any factor. `run_info.json` and `summary.json` record the factor used. z is height, positive toward the indenter (see **z sign** above).
 
 Quality columns:
-- `residualRMS`: of the joint fit window.
+- `residualRMS` describes the joint fit window before any local split refits. The per-row column `residualIsDeviance` is 1 for the square root of mean Poisson deviance (dimensionless) and 0 for least-squares RMS (ADU). A window extending outside the camera map uses least squares. Older files omit the per-row flag.
 - `minLobeSNR`: minimum lobe amplitude / camera noise SD.
 - `jointEmitterCount`, `lobeSeparationPixels`, `amplitude1/2`, `sigma1/2`.
 - `pairCost`, `separationResidual`: observed minus calibrated separation.
@@ -280,11 +306,11 @@ Quality columns:
   - `roiSignal`: sum of (image − fitted background plane) over pixels within `roi_radius_px` = 5 of either lobe centre.
   - `lobeSignal1`, `lobeSignal2`: integrated intensity of each fitted Gaussian, 2π·A·σ².
   - For a shared lobe the lobe signal is NaN, and the ROI also contains the neighbour's light. On the 10× 5 ms movie, `roiSignal` ≈ 0.98 × (`lobeSignal1` + `lobeSignal2`); the ROI also collects side-lobe rings.
-- **Precision** (`xPrecisionPx`, `yPrecisionPx`, `anglePrecisionDeg`, `zPrecisionUm`): 1-SD uncertainties from the fit covariance. They are propagated to the midpoint and angle, and to z through the local slope of the calibration curve. With least squares they are sandwich estimates with a per-pixel variance a + b·signal fitted to the residuals (shot noise makes lobe pixels noisier than background; the simple residual-variance scaling was 1.5–2× too small); in simulation the actual scatter was 1.07–1.2× the reported value. With the sCMOS likelihood (`--camera`) they are Cramér-Rao-like bounds, and were calibrated to within ~10% in simulation.
+- **Precision** (`xPrecisionPx`, `yPrecisionPx`, `anglePrecisionDeg`, `zPrecisionUm`) gives model-based 1-SD uncertainties propagated through the midpoint, angle and local slope of the z calibration. Least squares uses a sandwich estimate with variance a + b·signal fitted to the residuals. The sCMOS likelihood (`--camera`) uses a Fisher-information estimate. The simulation reports the measured scatter and median predicted uncertainty for each axis and brightness. In the 5 ms-like simulation, for example, the camera fit gave an angle SD of 0.41° across 40 beads and a median predicted SD of 0.53°.
 
 ## Camera calibration and sCMOS maximum likelihood (optional)
 
-The default fit is least squares. It weights every pixel equally, although sCMOS pixels differ in offset, gain and read noise, and shot noise grows with signal. With a camera map, the fits instead maximize the Poisson likelihood with per-pixel read noise (Huang et al. 2013). In simulation this gave about 33% better angle (z) precision on dim beads, and error bars that match the real scatter.
+The default fit is least squares. It weights every pixel equally, although sCMOS pixels differ in offset, gain and read noise, and shot noise grows with signal. With a camera map, the fit uses a Poisson approximation that incorporates per-pixel read noise (Huang et al. 2013). On the dimmest synthetic beads, ordinary least squares found 18/40 and the camera fit found 28/40. On the 15 beads that both found, angle SD went from 2.65° to 1.97°. X SD went from 0.327 to 0.275 px, and Y SD went from 0.214 to 0.232 px. These are single-frame simulated localizations.
 
 1. Record about 1000 **dark frames** (shutter closed), in the same readout mode and ROI as the movies. For the Prime BSI movies this is "Full well" 11-bit 200 MHz. Optionally also record 3 or more stacks of uniform light at different intensities (flats).
 2. Build the map:
@@ -292,20 +318,31 @@ The default fit is least squares. It weights every pixel equally, although sCMOS
    python camera_calibration.py --dark DARK.tif --flat F1.tif --flat F2.tif --flat F3.tif --out camera.npz
    python camera_calibration.py --dark DARK.tif --electrons-per-adu 0.xx --out camera.npz   # gain from the camera's test report
    ```
-   `--roi X,Y` gives the sensor offset of the dark stack if it is cropped; `--per-pixel-gain` fits the gain per pixel (needs ≥ 3 flat levels).
-3. Pass `--camera camera.npz` to `pipeline.py` or `analyze.py`. The movie's Micro-Manager ROI is used to cut the matching part of the map.
+   The camera builder reads the sensor origin from matching acquisition metadata. Use `--roi X,Y` to supply it explicitly. Dark and flat stacks used together must cover the same sensor pixels. With at least three flat-field levels, `--per-pixel-gain` estimates each pixel's gain.
+3. In **New analysis**, select a fitter map or a folder under **Camera noise calibration**. The CLI accepts the same selection with `--camera PATH`. For a folder, the fitter matches each movie's exposure and checks any camera settings shared by the acquisition and dark map. It uses retained-frame metadata first, then an unambiguous acquisition label or filename. If several maps match, select a file explicitly. An explicitly selected file applies to the movies even when a known setting differs, and the result records the discrepancy.
 
-`tools/simulate_camera_noise.py` compares both estimators on synthetic beads with a given camera map.
+The brightness check, threshold preview and movie fit use the selected dark map. The fit saves its source, any estimated gain, and the origin used to place the image on the sensor. When the dark map contains a measurement mask, the result also gives the number of measured and extrapolated image pixels. A missing sensor ROI is recorded as a centred-crop assumption.
+
+   The fitter subtracts each mapped pixel’s dark offset and restores the map’s mean baseline before detection, noise estimation, fitting, template scoring and intensity measurement. This also applies to temporally averaged seed images and recovery searches. With a per-pixel gain map, the fitter puts the image and read variance on a common gain scale. Lobe amplitudes and integrated signals are then in ADU at the map’s median gain. Lyndsey’s 1, 5 and 10 ms maps use a single estimated gain of 4 electrons/ADU and exposure-specific offset and variance maps.
+
+`tools/simulate_camera_noise.py` also runs least squares on the offset-corrected image, so it searches the same detection image as the camera fit. It reports paired precision on the beads both methods recovered.
+
+To refit completed movies with new dark maps, run
+`python tools/rerun_dark_calibration.py SOURCE_RUN [SOURCE_RUN ...] --camera MAP_FOLDER`
+from the pipeline directory. Each movie gets a new result folder. The batch records the
+selected map, gain source, timing and source settings. It reuses the saved frame interval
+when available. Choose `--movie-timing lyndsey` to use timestamps or the exposure-based
+estimate for eligible crops, or `--movie-timing frames` to report motion per frame.
 
 ## Validation
 
-- **`test_pipeline.py`, `test_track_analysis.py`, `explorer/test_explorer.py`** (68 tests). `test_pipeline.py`:
+- **`test_pipeline.py`, `test_track_analysis.py`, `test_result_migration.py`, `explorer/test_explorer.py`** cover fitting, motion analysis, archive conversion, and the explorer. The pipeline tests include
   - Analytic Jacobian; overlapping beads to within 0.1 px.
   - The three-spot shared-lobe case; clipped edge fits; ring rejection; no detections in pure noise.
   - LAP global assignment; all three trackers at a crossing, and Kalman prediction through a gap.
   - Recovery prediction; z disambiguation by separation; drift; lateral model; transient split.
-- **`tools/benchmark_injection.py`** adds real isolated calibration-bead PSFs (known z, scaled to movie brightness) to real movie frames. They are placed isolated, overlapping an existing bead (10–26 px), or 4–16 px from the image edge. It reports single-frame recall (no temporal recovery) by category, brightness and z, xy/z error, damage to existing beads, and unexplained extra detections.
-- **`tools/validate_results.py`** re-checks every exported row and track, the calibration hold-out reproducibility, and real-data completeness: the fraction of frames in which each persistent bead is localized.
+- **`tools/benchmark_injection.py`** adds isolated calibration-bead cutouts to movie frames and reuses each movie's saved fit settings, camera map and sensor position. The default reference challenge uses cutout peaks of 25–450 ADU. Add `--brightness movie` to sample the stronger-lobe fitted amplitudes of beads detected in each frame. This sample describes visible beads and can miss the dimmest population. The benchmark places cutouts in isolation, 10–26 px from an existing bead, or 4–16 px from an edge. It matches detections one-to-one within 2 px and reports recall, XY error, and the number of lost and extra detections. Its z error uses the tilt-adjusted depth of the source bead inside the calibration range, in stage µm. The PSFs come from the same stack used for calibration and retain some original noise. Results describe this injection test before tracking or Kalman refinement.
+- **`tools/validate_results.py`** checks exported rows and tracks, calibration reproducibility on held-out beads, and the fraction of frames in which each persistent bead is localized. The calibration report gives the supported training-plane range and counts held-out observations outside it. An error metric with no eligible observations has a count of zero and a null value.
 
 ## Practical limits
 

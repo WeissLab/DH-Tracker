@@ -12,11 +12,12 @@ result folder in place, after copying each file it changes to <folder>/_z_stack_
   *_localizations.mat (native MATLAB tables)            regenerated with export_tables.m if MATLAB exists
   calibration.npz                                       via pipeline.to_lab_z
   summary.json, validation.json, run_info.json          z ranges, lateral model, slide tilt, signed errors
-  exports/*.csv, exports/*.mat                          zMicrons, zStabilized, zAnalysis (deformation exports
-                                                        are already in lab z and are left alone)
+  exports/*.csv, exports/*.mat                          source z, analysis z and signed motion shifts in stack-z
+                                                        track exports; declared lab-z exports retain their sign
 
-Numbers are negated as text (no reformatting). A folder is marked with z_convention.json (and
-run_info.json z_convention = "up") and is skipped if already converted.
+CSV numbers are negated as text. The program stages the conversion before publishing it and can
+resume interrupted publication. Keep paired Explorer MAT and CSV exports together for provenance.
+If native MATLAB tables are deferred, rerun with MATLAB available to regenerate those tables.
 
 Usage:  python tools/convert_z_up.py FOLDER [FOLDER ...] [--no-matlab] [--dry-run]
 """
@@ -24,8 +25,6 @@ import argparse
 import csv
 import io
 import json
-import shutil
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -35,11 +34,13 @@ import scipy.io
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # the pipeline folder (this script is in tools/)
 import pipeline as P
+from result_io import result_z_convention, z_is_up
+from tools.result_migration import export_metadata, migration, repair_native_tables
 
 CSV_COLUMNS = {'_localizations.csv': ('zMicrons', 'zStabilized'), '_rejected.csv': ('zMicrons', 'zStabilized'),
                '_payload.csv': ('zMicrons', 'zStabilized'), '_drift.csv': ('dz', 'dzRaw'),
                '_motion_states.csv': ('vz', 'refine_dz_um')}
-EXPORT_COLUMNS = ('zMicrons', 'zStabilized', 'zAnalysis')
+EXPORT_COLUMNS = ('zMicrons', 'zStabilized', 'zAnalysis', 'refDz', 'refine_dz_um', 'vz')
 ODD = [i for i, t in enumerate(P.LATERAL_TERMS) if 'z^2' not in t]
 
 
@@ -54,32 +55,12 @@ def neg_text(s):
     return t[1:] if t.startswith('-') else '-'+t.lstrip('+')
 
 
-def convention(folder):
-    for name in ('z_convention.json', 'run_info.json'):
-        p = folder/name
-        if p.is_file():
-            try:
-                c = json.loads(p.read_text()).get('z_convention')
-                if c:
-                    return c
-            except (OSError, ValueError):
-                pass
-    return 'stack'
-
-
 class Converter:
-    def __init__(self, folder, dry):
-        self.folder, self.dry, self.changed = folder, dry, []
-
-    def backup(self, path):
-        dest = self.folder/'_z_stack_backup'/path.relative_to(self.folder)
-        if not self.dry and not dest.exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, dest)
-        self.changed.append(str(path.relative_to(self.folder)))
+    def __init__(self, tx):
+        self.tx = tx
 
     def csv_file(self, path, columns, skip_if=()):
-        text = path.read_text(encoding='utf-8')
+        text = self.tx.source(path).read_text(encoding='utf-8-sig')
         rows = list(csv.reader(io.StringIO(text)))
         if not rows:
             return
@@ -93,15 +74,20 @@ class Converter:
             for i in idx:
                 if i < len(r):
                     r[i] = neg_text(r[i])
-        self.backup(path)
-        if not self.dry:
+        target = self.tx.output(path)
+        if target:
             out = io.StringIO()
             csv.writer(out, lineterminator='\n').writerows(rows)
-            path.write_text(out.getvalue(), encoding='utf-8')
+            target.write_text(out.getvalue(), encoding='utf-8')
 
     def payload_mat(self, path):
-        s = scipy.io.loadmat(path)
+        s = scipy.io.loadmat(self.tx.source(path))
         keep = {k: v for k, v in s.items() if not k.startswith('__')}
+        if 'metadataJSON' in keep:
+            meta = json.loads(str(keep['metadataJSON'].item()))
+            if z_is_up(meta.get('z_convention')):
+                return
+            keep['metadataJSON'] = json.dumps(self.metadata(meta))
         keep['localizationMatrix'][:, 7] *= -1
         if 'stabilizedMatrix' in keep and keep['stabilizedMatrix'].size:
             keep['stabilizedMatrix'][:, 2] *= -1
@@ -113,15 +99,12 @@ class Converter:
             ic = keep['interpolatedCalibration'][::-1].copy()
             ic[:, 0] *= -1
             keep['interpolatedCalibration'] = ic
-        if 'metadataJSON' in keep:
-            meta = json.loads(str(np.ravel(keep['metadataJSON'])[0]))
-            keep['metadataJSON'] = json.dumps(self.metadata(meta))
         for k in ('columnNames', 'qualityNames'):
             if k in keep:
                 keep[k] = np.asarray([str(np.ravel(v)[0]).strip() if np.size(v) else '' for v in np.ravel(keep[k])], dtype=object)
-        self.backup(path)
-        if not self.dry:
-            scipy.io.savemat(path, keep, do_compression=True)
+        target = self.tx.output(path)
+        if target:
+            scipy.io.savemat(target, keep, do_compression=True)
 
     def metadata(self, meta):
         if 'calibration_supported_z_um' in meta:
@@ -137,17 +120,20 @@ class Converter:
         return meta
 
     def npz(self, path):
-        cal = dict(np.load(path, allow_pickle=True))
+        with np.load(self.tx.source(path), allow_pickle=True) as archive:
+            cal = dict(archive)
         if str(cal.get('z_convention', '')) == P.Z_CONVENTION:
             return
         cal = {k: (v.item() if isinstance(v, np.ndarray) and v.dtype == object and v.shape == () else v) for k, v in cal.items()}
         out = P.to_lab_z(cal)
-        self.backup(path)
-        if not self.dry:
-            np.savez_compressed(path, **out)
+        target = self.tx.output(path)
+        if target:
+            np.savez_compressed(target, **out)
 
     def summary(self, path):
-        s = json.loads(path.read_text())
+        s = json.loads(self.tx.source(path).read_text())
+        if z_is_up(s.get('z_convention')):
+            return
         if 'calibration_supported_z_um' in s:
             lo, hi = s['calibration_supported_z_um']
             s['calibration_supported_z_um'] = [-hi, -lo]
@@ -162,12 +148,10 @@ class Converter:
                 if k in t:
                     t[k] = -t[k]
         s['z_convention'], s['z_direction'] = P.Z_CONVENTION, P.Z_CONVENTION_TEXT
-        self.backup(path)
-        if not self.dry:
-            path.write_text(json.dumps(s, indent=2))
+        self.tx.json(path, s)
 
     def validation(self, path):
-        v = json.loads(path.read_text())
+        v = json.loads(self.tx.source(path).read_text())
 
         def walk(o):
             if isinstance(o, dict):
@@ -175,12 +159,10 @@ class Converter:
             if isinstance(o, list):
                 return [walk(x) for x in o]
             return o
-        self.backup(path)
-        if not self.dry:
-            path.write_text(json.dumps(walk(v), indent=2))
+        self.tx.json(path, walk(v))
 
     def export_mat(self, path):
-        s = scipy.io.loadmat(path)
+        s = scipy.io.loadmat(self.tx.source(path))
         if 'uz' in s:                         # deformation field export: already lab z
             return
         hit = [k for k in EXPORT_COLUMNS if k in s]
@@ -193,57 +175,73 @@ class Converter:
             info = json.loads(str(np.ravel(keep['export_info_json'])[0]))
             info['z_convention'] = P.Z_CONVENTION
             keep['export_info_json'] = json.dumps(info)
-        self.backup(path)
-        if not self.dry:
-            scipy.io.savemat(path, keep, do_compression=True)
+        target = self.tx.output(path)
+        if target:
+            scipy.io.savemat(target, keep, do_compression=True)
 
 
 def convert(folder, dry=False, matlab=None):
-    folder = Path(folder).resolve()
-    if convention(folder) == P.Z_CONVENTION:
-        print(f'{folder}: already z up, skipped')
+    with migration(folder, '_z_stack_backup', dry) as tx:
+        return _convert(tx, matlab)
+
+
+def _convert(tx, matlab):
+    folder = tx.folder
+    if z_is_up(result_z_convention(folder)):
+        repair_native_tables(tx, 'z_convention.json', matlab, P.ROOT)
+        print(f'{folder}: already z up')
         return []
-    c = Converter(folder, dry)
-    for path in sorted(folder.glob('*.csv')):
-        for suffix, cols in CSV_COLUMNS.items():
-            if path.name.endswith(suffix):
-                c.csv_file(path, cols)
-    for path in sorted(folder.glob('*_payload.mat')):
+    c = Converter(tx)
+    for suffix, cols in CSV_COLUMNS.items():
+        for path in tx.movie_files(suffix):
+            c.csv_file(path, cols)
+    for path in tx.movie_files('_payload.mat'):
         c.payload_mat(path)
-    if (folder/'calibration.npz').is_file():
-        c.npz(folder/'calibration.npz')
-    if (folder/'summary.json').is_file():
-        c.summary(folder/'summary.json')
-    if (folder/'validation.json').is_file():
-        c.validation(folder/'validation.json')
+    for name, convert_file in [('calibration.npz', c.npz), ('summary.json', c.summary),
+                               ('validation.json', c.validation)]:
+        if (folder/name).is_file():
+            convert_file(folder/name)
+    motion = folder/'track_motion_summary.json'
+    if motion.is_file():
+        reports = json.loads(tx.source(motion).read_text())
+        changed_stages = False
+        for name, report in reports.items():
+            if tx.movies is not None and name not in tx.movies:
+                continue
+            stages = report.get('stages') if isinstance(report, dict) else None
+            if stages and not z_is_up(stages.get('direction_z_convention')):
+                stages['direction_requires_refit'] = True
+                changed_stages = True
+        if changed_stages:
+            tx.json(motion, reports)
     ex = folder/'exports'
-    if ex.is_dir():
-        for path in sorted(ex.glob('*.csv')):
-            c.csv_file(path, EXPORT_COLUMNS, skip_if=('uz_um',))
-        for path in sorted(ex.glob('*.mat')):
-            c.export_mat(path)
-    stamp = dict(z_convention=P.Z_CONVENTION, z_direction=P.Z_CONVENTION_TEXT,
-                 converted=datetime.now().isoformat(timespec='seconds'), converted_by='convert_z_up.py', files=c.changed)
-    if not dry:
-        (folder/'z_convention.json').write_text(json.dumps(stamp, indent=2))
-        ri = folder/'run_info.json'
-        if ri.is_file():
-            info = json.loads(ri.read_text())
-            if 'z_convention' not in info:
-                c.backup(ri)
-            info['z_convention'], info['z_direction'] = P.Z_CONVENTION, P.Z_CONVENTION_TEXT
-            ri.write_text(json.dumps(info, indent=2))
-        tables = sorted(folder.glob('*_localizations.mat'))
-        if tables and any(folder.glob('*_payload.mat')):
-            if matlab and Path(matlab).exists():
-                for t in tables:
-                    c.backup(t)
-                cmd = "addpath('"+str(P.ROOT).replace("'", "''")+"'); export_tables('"+str(folder).replace("'", "''")+"');"
-                subprocess.run([matlab, '-batch', cmd], check=True, timeout=900)
-            else:
-                print(f'{folder}: MATLAB not found; run export_tables.m to regenerate {len(tables)} native table file(s)')
-    print(f"{folder}: {'would change' if dry else 'converted'} {len(c.changed)} file(s)")
-    return c.changed
+    pairs = sorted({p.stem for p in ex.glob('*') if p.suffix in {'.csv', '.mat'}})
+    for stem in pairs:
+        mat, table = ex/(stem+'.mat'), ex/(stem+'.csv')
+        info, movie, _ = export_metadata(tx.source(mat))
+        if movie and tx.movies is not None and movie not in tx.movies:
+            continue
+        if z_is_up(info.get('z_convention')):
+            continue  # Explorer already reflected the CSV and MAT together at export time.
+        if table.is_file():
+            c.csv_file(table, EXPORT_COLUMNS, skip_if=('uz_um',))
+        if mat.is_file():
+            c.export_mat(mat)
+    if not tx.changed:
+        print(f'{folder}: no stack-coordinate results to convert')
+        return []
+    ri = folder/'run_info.json'
+    if ri.is_file():
+        info = json.loads(tx.source(ri).read_text())
+        info['z_convention'], info['z_direction'] = P.Z_CONVENTION, P.Z_CONVENTION_TEXT
+        tx.json(ri, info)
+    tables = tx.native_tables(matlab, P.ROOT)
+    changed = list(tx.changed)
+    tx.commit('z_convention.json', dict(z_convention=P.Z_CONVENTION, z_direction=P.Z_CONVENTION_TEXT,
+              converted=datetime.now().isoformat(timespec='seconds'), converted_by='convert_z_up.py',
+              native_tables_pending=tables))
+    print(f"{folder}: {'would change' if tx.dry else 'converted'} {len(changed)} file(s)")
+    return changed
 
 
 def main(argv=None):

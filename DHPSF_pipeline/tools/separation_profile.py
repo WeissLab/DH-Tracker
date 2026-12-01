@@ -40,6 +40,7 @@ def spot_pairs(path, cfg, frames, max_r=40., max_ratio=2.):
     for index in np.unique(np.linspace(0, n-1, frames).astype(int)):
         seed = P.seed_image(path, index, cfg)
         image = P.read_frame(path, index) if seed is None else seed
+        image = P._camera_image(image, cfg)
         xy, values, strong = P.find_peaks(image, cfg)
         keep = values >= strong
         xy, values = subpixel(P.dog(image, cfg), xy[keep]), values[keep]
@@ -55,21 +56,27 @@ def spot_pairs(path, cfg, frames, max_r=40., max_ratio=2.):
     return np.vstack(out) if out else np.empty((0, 3))
 
 
-def profile(d, bins):
-    """Pair counts per annulus area, normalized so the far-distance background is 1."""
+def profile(d, bins, *, with_background=False):
+    """Pair density per annulus, normalized when the distant bins contain pairs."""
     counts, edges = np.histogram(d, bins)
     r = (edges[1:]+edges[:-1])/2
     g = counts/(2*np.pi*r*np.diff(edges))
-    tail = g[r > .8*r.max()]
-    return r, g/(tail.mean() if tail.size and tail.mean() > 0 else 1)
+    background = float(g[r > .8*r.max()].mean())
+    if background > 0:
+        g /= background
+    return (r, g, background) if with_background else (r, g)
 
 
-def peak(r, g, lo=6.):
+def peak(r, g, lo=6., baseline=1.):
     """Location, half-maximum width and height of the strongest peak above lo px."""
-    smooth = gaussian_filter1d(g, 1.)
     use = r >= lo
+    if not np.any(g[use] > 0):
+        return np.nan, np.nan, np.nan
+    smooth = gaussian_filter1d(g, 1.)
     i = np.flatnonzero(use)[np.argmax(smooth[use])]
-    half = 1+(smooth[i]-1)/2
+    if smooth[i] <= baseline:
+        return np.nan, np.nan, np.nan
+    half = baseline+(smooth[i]-baseline)/2
     left, right = i, i
     while left > 0 and smooth[left] > half:
         left -= 1
@@ -84,25 +91,41 @@ def main():
     ap.add_argument('--frames', type=int, default=8)
     ap.add_argument('--tiles', type=int, default=3)
     ap.add_argument('--max-r', type=float, default=40.)
+    ap.add_argument('--camera', type=Path, help='camera calibration NPZ for correcting the spot-detection image')
+    ap.add_argument('--offset', type=int, nargs=2, metavar=('X', 'Y'), help='top-left sensor pixel of this movie')
     ap.add_argument('--out', type=Path)
     args = ap.parse_args()
+    if args.frames < 1 or args.tiles < 1 or not np.isfinite(args.max_r) or args.max_r <= 6:
+        ap.error('frames and tiles must be positive, and the maximum pair radius must exceed 6 px')
     cfg = P.Config()
+    if args.camera:
+        offset = args.offset or P.image_offset(args.movie, cfg.sensor_size_px)
+        cfg = P.Config(camera_file=str(args.camera), noise_model='poisson',
+                       camera_offset_x=offset[0], camera_offset_y=offset[1])
     pairs = spot_pairs(args.movie, cfg, args.frames, args.max_r)
-    bins = np.arange(2, args.max_r+.5, .5)
-    r, g = profile(pairs[:, 0], bins)
-    r0, width, height = peak(r, g)
-    print(f'{args.movie.name}: {len(pairs)} similar-brightness spot pairs from {args.frames} frames')
-    print(f'  characteristic lobe separation {r0:.1f} px (half-max width {width:.1f} px, peak {height:.1f}x background)')
-    print(f'  suggested min/max_separation: {max(r0-max(2*width, 5), 4):.0f} .. {r0+max(2*width, 8):.0f} px')
-    h, w = P.stack_reader(args.movie).shape[-2:]
+    bins = np.r_[np.arange(2, args.max_r, .5), args.max_r]
+    r, g, background = profile(pairs[:, 0], bins, with_background=True)
+    r0, width, height = peak(r, g, baseline=float(background > 0))
+    n, h, w = P.stack_reader(args.movie).shape
+    sampled = min(n, args.frames)
+    print(f'{args.movie.name}: {len(pairs)} similar-brightness spot pairs from {sampled} frame{"s" if sampled != 1 else ""}')
+    if np.isfinite(r0):
+        level = f'{height:.1f}x background' if background > 0 else 'no distant pairs to estimate background'
+        title = f'lobe separation {r0:.1f} px'
+        print(f'  characteristic {title} (half-max width {width:.1f} px, {level})')
+        print(f'  suggested min/max_separation: {max(r0-max(2*width, 5), 4):.0f} .. {r0+max(2*width, 8):.0f} px')
+    else:
+        title = 'no measurable lobe-separation peak'
+        print('  '+title)
     t = args.tiles
     grid = np.full((t, t), np.nan)
     for i in range(t):
         for j in range(t):
-            m = ((pairs[:, 1] >= j*w/t) & (pairs[:, 1] < (j+1)*w/t) &
-                 (pairs[:, 2] >= i*h/t) & (pairs[:, 2] < (i+1)*h/t))
+            m = ((pairs[:, 1]-1 >= j*w/t) & (pairs[:, 1]-1 < (j+1)*w/t) &
+                 (pairs[:, 2]-1 >= i*h/t) & (pairs[:, 2]-1 < (i+1)*h/t))
             if m.sum() > 50:
-                grid[i, j] = peak(*profile(pairs[m, 0], bins))[0]
+                radii, density, bg = profile(pairs[m, 0], bins, with_background=True)
+                grid[i, j] = peak(radii, density, baseline=float(bg > 0))[0]
     print('  per-tile separation (rows top->bottom, px):')
     for row in grid:
         print('   ', '  '.join('  -- ' if np.isnan(v) else f'{v:5.1f}' for v in row))
@@ -112,9 +135,10 @@ def main():
         import matplotlib.pyplot as plt
         fig, ax = plt.subplots(1, 2, figsize=(12, 4.5))
         ax[0].plot(r, g, 'k')
-        ax[0].axvline(r0, color='r', ls='--')
-        ax[0].set(xlabel='spot pair distance (px)', ylabel='pairs per annulus area (background = 1)',
-                  title=f'{args.movie.name}\nlobe separation {r0:.1f} px')
+        if np.isfinite(r0):
+            ax[0].axvline(r0, color='r', ls='--')
+        ylabel = 'pair density / distant background' if background > 0 else 'pair density (pairs per pixel²)'
+        ax[0].set(xlabel='spot pair distance (px)', ylabel=ylabel, title=f'{args.movie.name}\n{title}')
         im = ax[1].imshow(grid, cmap='viridis', extent=(0, w, h, 0))
         for i in range(t):
             for j in range(t):

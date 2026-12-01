@@ -63,11 +63,20 @@ function krige(D, n, y, noise, ell, s2) {
 function median(a) { const s = Float64Array.from(a).sort(); return s.length ? s[s.length >> 1] : NaN; }
 function variance(a) { let m = 0; for (const v of a) m += v; m /= a.length; let s = 0; for (const v of a) s += (v - m) ** 2; return s / Math.max(1, a.length - 1); }
 
-export function nearestSpacing(P) {
-  const n = P.length / 3, D = sqDists(P), nn = [];
-  for (let i = 0; i < n; i++) { let m = Infinity; for (let j = 0; j < n; j++) if (j !== i && D[i * n + j] < m) m = D[i * n + j]; nn.push(Math.sqrt(m)); }
+function spacingFromDistances(D, n) {
+  const nn = [];
+  for (let i = 0; i < n; i++) {
+    let min = Infinity;
+    for (let j = 0; j < n; j++) {
+      const squared = D[i * n + j];
+      if (squared > 0 && squared < min) min = squared;
+    }
+    if (Number.isFinite(min)) nn.push(Math.sqrt(min));
+  }
   return median(nn);
 }
+
+export function nearestSpacing(P) { return spacingFromDistances(sqDists(P), P.length / 3); }
 
 // Choose ℓ (shared by the three components) and s² (per component) by marginal likelihood.
 // P: Float64Array 3n positions (µm); U: [ux, uy, uz] Float64Arrays; V: matching noise variances.
@@ -81,7 +90,11 @@ export function fitHyper(P, U, V, fixedEll = null) {
 // the same, as a generator yielding the fraction done after each length scale (for a progress bar)
 export function* fitHyperSteps(P, U, V, fixedEll = null) {
   const n = P.length / 3, D = sqDists(P);
-  const nn = nearestSpacing(P);
+  const nn = spacingFromDistances(D, n);
+  if (!Number.isFinite(nn)) return null;
+  if (U.every(axis => axis.every(v => v === 0)) && V.every(axis => axis.every(v => v === 0))) {
+    return { ell: fixedEll || nn, s2: [0, 0, 0], nn };
+  }
   const ells = fixedEll ? [fixedEll] : [0.5, 0.7, 1, 1.4, 2, 2.8, 4, 5.6, 8].map((f) => f * nn);
   let best = null;
   for (const [i, ell] of ells.entries()) {
@@ -97,15 +110,18 @@ export function* fitHyperSteps(P, U, V, fixedEll = null) {
       if (!bc) { total = -Infinity; break; }
       total += bc.lml; s2s.push(bc.s2);
     }
-    if (!best || total > best.lml) best = { ell, s2: s2s, lml: total };
+    if (Number.isFinite(total) && (!best || total > best.lml)) best = { ell, s2: s2s, lml: total };
   }
-  return { ...best, nn };
+  return best ? { ...best, nn } : null;
 }
 
 // Condition on the data with given hyperparameters; returns a predictor over many points.
 export function condition(P, U, V, ell, s2) {
-  const n = P.length / 3, D = sqDists(P);
-  const comps = [0, 1, 2].map((c) => krige(D, n, U[c], V[c], ell, s2[c]));
+  const n = P.length / 3;
+  const zero = U.every(axis => axis.every(v => v === 0));
+  const D = zero ? null : sqDists(P);
+  const comps = zero ? U.map(() => ({ mu: 0, alpha: new Float64Array(n) }))
+                     : [0, 1, 2].map(c => krige(D, n, U[c], V[c], ell, s2[c]));
   if (comps.some((c) => !c)) return null;
   const g = -0.5 / (ell * ell);
   // Q: Float64Array 3m query points -> { u: [3 Float64Array m], density: Float64Array m, grad? }

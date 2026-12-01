@@ -13,6 +13,9 @@ import json
 import os
 from pathlib import Path
 
+from filelock import FileLock
+from result_io import write_json_atomic
+
 PROGRAM_DIR = Path(__file__).resolve().parent
 LEGACY_RESULTS = PROGRAM_DIR / 'runs'          # where results went before this setting existed
 
@@ -26,7 +29,7 @@ def settings_path() -> Path:
 
 def load() -> dict:
     try:
-        d = json.loads(settings_path().read_text(encoding='utf-8'))
+        d = json.loads(settings_path().read_text(encoding='utf-8-sig'))
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -34,22 +37,31 @@ def load() -> dict:
 
 def save(**changes) -> dict:
     """Update the given settings (None removes one) and write the file; returns all settings."""
-    d = load()
-    for k, v in changes.items():
-        if v is None:
-            d.pop(k, None)
-        else:
-            d[k] = str(v)
     p = settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix('.tmp')
-    tmp.write_text(json.dumps(d, indent=2), encoding='utf-8')
-    os.replace(tmp, p)
+    with FileLock(str(p) + '.lock', timeout=10):
+        d = load()
+        for k, v in changes.items():
+            if v is None:
+                d.pop(k, None)
+            else:
+                d[k] = str(v)
+        write_json_atomic(p, d)
     return d
 
 
+def documents_dir() -> Path:
+    if os.name == 'nt':
+        import ctypes
+        # CSIDL_PERSONAL follows Windows' Documents folder, including OneDrive redirection.
+        path = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, path) == 0 and path.value:
+            return Path(path.value)
+    return Path.home() / 'Documents'
+
+
 def default_results_dir() -> Path:
-    return Path.home() / 'Documents' / 'DH-Tracker results'
+    return documents_dir() / 'DH-Tracker results'
 
 
 def results_dir() -> Path:
@@ -71,14 +83,17 @@ def ask_folder(title: str, initial: Path | None) -> Path | None:
         from tkinter import filedialog
     except ImportError:
         return None
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes('-topmost', True)        # in front of the browser / console
     try:
-        p = filedialog.askdirectory(title=title, initialdir=str(initial) if initial and initial.is_dir() else None,
-                                    mustexist=False, parent=root)
-    finally:
-        root.destroy()
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            root.attributes('-topmost', True)
+            p = filedialog.askdirectory(title=title, initialdir=str(initial) if initial and initial.is_dir() else None,
+                                        mustexist=False, parent=root)
+        finally:
+            root.destroy()
+    except tk.TclError:
+        return None
     return Path(p) if p else None
 
 
@@ -87,16 +102,19 @@ def choose(force: bool = False) -> dict:
     d = load()
     if force or 'data_dir' not in d:
         print('Choose the folder that holds your movies (TIFF files); the file picker will open there.', flush=True)
-        p = ask_folder('DH-Tracker: folder with your movies (TIFF files)', Path.home() / 'Documents')
+        p = ask_folder('DH-Tracker: folder with your movies (TIFF files)', documents_dir())
         if p:
             d = save(data_dir=p)
     if force or 'results_dir' not in d:
-        print(f'Choose where results are saved (suggested: {default_results_dir()}).', flush=True)
-        p = ask_folder('DH-Tracker: where to save results (Cancel = Documents\\DH-Tracker results)',
-                       Path.home() / 'Documents')
-        p = p or default_results_dir()
-        p.mkdir(parents=True, exist_ok=True)
-        d = save(results_dir=p)
+        previous = d.get('results_dir')
+        suggested = Path(previous) if previous else default_results_dir()
+        print(f'Choose where results are saved (suggested: {suggested}).', flush=True)
+        p = ask_folder(f'DH-Tracker: where to save results (Cancel keeps {suggested})',
+                       suggested if suggested.is_dir() else suggested.parent)
+        if p is not None or not previous:
+            p = p or suggested
+            p.mkdir(parents=True, exist_ok=True)
+            d = save(results_dir=p)
     return d
 
 

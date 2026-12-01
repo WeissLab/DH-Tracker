@@ -38,37 +38,59 @@ import argparse
 import json
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID, uuid4
 
 import numpy as np
 import torch
+from acquisition_metadata import recorded_timing
+from result_io import (MOTION_NO_ELIGIBLE_TRACKS, REFINEMENT_DYNAMICS, camera_interval_assumption, content_sha256, file_version, require_localizations_ready, motion_publish_marker, replace_output,
+                       movie_pixel_calibration, result_publish_lock, result_z_convention, run_motion_timing, write_json_atomic, z_is_up)
 
 torch.set_default_dtype(torch.float64)
 LOG2PI = math.log(2*math.pi)
 
 
 # ------------------------------------------------------------------ data
+class NoEligibleTracks(ValueError):
+    """The localization table is readable but no track meets the requested inclusion criteria."""
+
+
 def load_tracks(csv, pixel_size_um, coords='stabilized', min_points=10):
     """Tracks as padded arrays: obs (B, T, 3) µm, var (B, T, 3) µm^2, mask (B, T), plus bookkeeping.
 
     coords: 'stabilized' (whole-field shake removed; default), 'corrected' or 'raw'. Each track
     starts at t = 0 (its first frame); frames it misses are masked, not dropped.
     """
-    d = np.genfromtxt(csv, delimiter=',', names=True)
+    if min_points < 1:
+        raise ValueError('min_points must be positive')
+    if not np.isfinite(pixel_size_um) or pixel_size_um <= 0:
+        raise ValueError('pixel size must be finite and positive')
+    d = np.atleast_1d(np.genfromtxt(csv, delimiter=',', names=True))
+    for col in ('track_number', 'frame_number'):
+        v = d[col]
+        if not np.all(np.isfinite(v) & (v == np.floor(v))) or (col == 'frame_number' and np.any(v < 1)):
+            raise ValueError(f'invalid {col} in {csv}')
     xcol, ycol, zcol = {'stabilized': ('xStabilized', 'yStabilized', 'zStabilized'),
                         'corrected': ('xCorrected', 'yCorrected', 'zMicrons'),
                         'raw': ('xMean', 'yMean', 'zMicrons')}[coords]
+    missing = {xcol, ycol, zcol, 'xPrecisionPx', 'yPrecisionPx', 'zPrecisionUm'}.difference(d.dtype.names or ())
+    if missing:
+        raise ValueError(f'missing columns in {csv}: {", ".join(sorted(missing))}')
     ids, tracks = [], []
     for t in np.unique(d['track_number']):
         r = d[d['track_number'] == t]
         r = r[np.argsort(r['frame_number'])]
         ok = np.isfinite(r[xcol]) & np.isfinite(r[ycol]) & np.isfinite(r[zcol])
         r = r[ok]
+        if np.any(np.diff(r['frame_number']) == 0):
+            raise ValueError(f'track {int(t)} has multiple localizations in the same frame in {csv}')
         if len(r) < min_points:
             continue
         ids.append(int(t))
         tracks.append(r)
     if not tracks:
-        raise ValueError(f'no tracks with at least {min_points} valid localizations in {csv}')
+        raise NoEligibleTracks(f'no tracks with at least {min_points} valid {coords} XYZ localizations in {csv}')
     B = len(tracks)
     T = int(max(r['frame_number'][-1]-r['frame_number'][0] for r in tracks))+1
     obs = np.zeros((B, T, 3)); var = np.ones((B, T, 3)); mask = np.zeros((B, T), bool)
@@ -87,31 +109,42 @@ def load_tracks(csv, pixel_size_um, coords='stabilized', min_points=10):
     return dict(ids=np.asarray(ids), obs=obs, var=var, mask=mask, frame0=frame0, T=T)
 
 
-def estimate_error_scale(data, min_pairs=20):
+def estimate_error_scale(data, min_pairs=20, *, max_scale=4., return_details=False):
     """Per-axis factor on the reported localization errors, from the data.
 
     For a random walk observed with white localization noise of variance s^2, consecutive steps
     are anticorrelated: cov(step_t, step_t+1) = -s^2, whatever the step size or a slow drift.
-    The median over tracks of -cov / mean(reported variance) gives the factor squared. Without
+    The denominator is the mean reported variance at the shared middle observations of those
+    exact step pairs. The median over tracks of -cov / mean(variance) gives the factor squared. Without
     it, errors that are reported too small look like 'confinement' (white scatter around a point).
     """
-    out = []
-    for a in range(3):
-        est = []
-        for b in range(len(data['ids'])):
-            m = data['mask'][b]
-            ok = m[1:] & m[:-1]
-            inc = np.diff(data['obs'][b, :, a])
-            both = ok[1:] & ok[:-1]
-            if both.sum() < min_pairs:
-                continue
-            c = np.median(inc[ok])
-            est.append(-np.mean((inc[:-1][both]-c)*(inc[1:][both]-c))/np.mean(data['var'][b, m, a]))
-        out.append(math.sqrt(min(max(np.median(est), .25), 16.)) if est else 1.)
-    return np.asarray(out)
+    if not np.isfinite(max_scale) or max_scale < .5:
+        raise ValueError('maximum error scale must be finite and at least 0.5')
+    ratios = []
+    for obs, var, mask in zip(data['obs'], data['var'], data['mask']):
+        steps = mask[:-1] & mask[1:]
+        pairs = steps[:-1] & steps[1:]
+        if pairs.sum() < min_pairs:
+            continue
+        increments = np.diff(obs, axis=0)
+        increments = increments - np.median(increments[steps], axis=0)
+        covariance = np.mean((increments[:-1] * increments[1:])[pairs], axis=0)
+        ratios.append(-covariance / np.mean(var[1:-1][pairs], axis=0))
+    estimated = np.sqrt(np.maximum(np.median(ratios, axis=0), 0)) if ratios else None
+    scale = np.clip(estimated, .5, max_scale) if ratios else np.ones(3)
+    if not return_details:
+        return scale
+    return scale, dict(tracks_used=len(ratios), minimum=.5, maximum=max_scale,
+                       before_limits_xyz=estimated.tolist() if ratios else None)
 
 
 # ------------------------------------------------------------------ single-model Kalman filter
+def _scaled_variances(data, kappa):
+    axis_factors = np.broadcast_to(np.asarray(kappa, float), (3,))
+    var = torch.where(torch.as_tensor(data['mask'])[..., None], torch.as_tensor(data['var']), 0.)
+    return var * torch.as_tensor(axis_factors**2)
+
+
 def _kalman(model, obs, var, mask, d, q=None, v=None, l=None, H0=5., smooth=False, positions=False):
     """Log-likelihood per track (B,) of one motion model; tensors obs/var (B,T,A), mask (B,T), params (B,).
 
@@ -120,6 +153,12 @@ def _kalman(model, obs, var, mask, d, q=None, v=None, l=None, H0=5., smooth=Fals
     true position r and its variance, (B, T, A) each (forward filter + backward pass: every
     position is estimated from the whole track).
     """
+    dynamics = _single_dynamics(model, d, q, v, l, H0)
+    return _kalman_lin(obs, var, mask, *dynamics, smooth, positions)
+
+
+def _single_dynamics(model, d, q=None, v=None, l=None, H0=5.):
+    """State transition, process variances and hidden-state initialization used by one model."""
     d2 = (d*d)[:, None]
     one, zero = torch.ones_like(d)[:, None], torch.zeros_like(d)[:, None]
     if model == 'brownian':
@@ -130,10 +169,15 @@ def _kalman(model, obs, var, mask, d, q=None, v=None, l=None, H0=5., smooth=Fals
         a, b, q00, q11, conf, p11_0 = (1-l)[:, None], l[:, None], (1-l)[:, None]**2*d2, (q*q)[:, None], one, H0**2*one
     else:
         raise ValueError(model)
-    return _kalman_lin(obs, var, mask, a, b, q00, q11, conf, p11_0, smooth, positions)
+    return a, b, q00, q11, conf, p11_0
 
 
-BIG_VAR = 1e12      # variance given to missing frames: the gain is ~0, so they are simply predicted over
+def _innovation(observation, predicted, variance, present):
+    """Residual, gain denominator and log variance. A missing frame has zero gain and log weight."""
+    residual = torch.where(present, observation - predicted, 0.)
+    denominator = torch.where(present, variance, float('inf'))
+    log_variance = torch.log(torch.where(present, variance, 1.))
+    return residual, denominator, log_variance
 
 
 def _kalman_lin(obs, var, mask, a, b, q00, q11, conf, p11_0, smooth=False, positions=False):
@@ -154,9 +198,8 @@ def _kalman_lin(obs, var, mask, a, b, q00, q11, conf, p11_0, smooth=False, posit
     p01 = torch.zeros_like(y0)
     p11 = p11_0.expand(B, A).clone()
     aa, ab2, bb = a*a, 2*a*b, b*b
-    # missing frames: a huge measurement variance makes the update a no-op (gain ~1e-12)
     maskf = mask.to(obs.dtype)
-    veff = torch.where(mask[..., None], var, torch.full_like(var, BIG_VAR))
+    var = torch.where(mask[..., None], var, 0.)
     ll = torch.zeros(B, A, dtype=obs.dtype)
     keep = [] if smooth else None
     if smooth:
@@ -168,15 +211,14 @@ def _kalman_lin(obs, var, mask, a, b, q00, q11, conf, p11_0, smooth=False, posit
         pp01 = a*p01+b*p11
         pp11 = p11+q11
         # update
-        S = pp00+veff[:, t]
-        e = obs[:, t]-pm0
+        e, S, logS = _innovation(obs[:, t], pm0, pp00+var[:, t], mask[:, t, None])
         k0, k1 = pp00/S, pp01/S
         m0 = pm0+k0*e
         m1 = pm1+k1*e
         p00 = pp00*(1-k0)
         p01 = pp01*(1-k0)
         p11 = pp11-k1*pp01
-        ll = ll+maskf[:, t, None]*(torch.log(S)+e*e/S)
+        ll = ll+logS+e*e/S
         if smooth:
             keep.append((m0, m1, p00, p01, p11, pm0, pm1, pp00, pp01, pp11))
     ll = -.5*(ll.sum(-1)+LOG2PI*A*(maskf[:, 1:].sum(1)))
@@ -258,15 +300,17 @@ def fit_single_models(data, steps=150, lr=.05, kappa=1., method='grid', starts=N
     missed the best confined optimum for ~40% of tracks.
     Gradient alternatives, all models and starts in one batch (see _kalman_lin): 'hybrid'
     (L-BFGS then Adam), 'lbfgs' (`steps` = max iterations) or 'adam' (`steps` steps at rate lr)."""
-    obs = torch.as_tensor(data['obs']); var = torch.as_tensor(data['var'])*torch.as_tensor(np.broadcast_to(np.asarray(kappa, float), (3,)))**2
+    obs = torch.as_tensor(data['obs'])
+    var = _scaled_variances(data, kappa)
     mask = torch.as_tensor(data['mask'])
     B = obs.shape[0]
     # starting step size from the robust frame-to-frame scatter, minus the localization error
     diffs = np.diff(data['obs'], axis=1)[:, :, :2]
     ok = data['mask'][:, 1:] & data['mask'][:, :-1]
     step = np.array([np.median(np.abs(diffs[b][ok[b]])) if ok[b].any() else .1 for b in range(B)])*1.4826
-    noise = np.sqrt(np.median(data['var'][:, :, :2], axis=(1, 2)))
-    d0 = np.sqrt(np.clip(step**2/2-noise**2, 1e-4, None))
+    # Padded frames contain placeholder variances. Only measured XY uncertainties inform the starting step.
+    noise_var = np.array([np.median(v[seen, :2]) for v, seen in zip(data['var'], data['mask'])])
+    d0 = np.sqrt(np.clip(step**2/2-noise_var, 1e-4, None))
     if method == 'grid':
         llB, pB = _grid_fit('brownian', obs, var, mask, np.log(d0))
         log_e0 = torch.log(pB['e']).numpy() if FIT_ERROR else None       # the other models start at the Brownian e
@@ -540,7 +584,14 @@ def classify(fit, alpha=.05):
     return cls, np.exp(log_rho_c), np.exp(log_rho_d)
 
 
-def refine_positions(data, fit, cls, kappa=1.):
+def _track_error_factors(fit, cls):
+    """The localization error multiplier fitted by each track's selected motion model."""
+    return np.select([cls == 'confined', cls == 'directed'],
+                     [fit.get('e_confined', 1.), fit.get('e_directed', 1.)],
+                     fit.get('e_brownian', 1.))
+
+
+def refine_positions(data, fit, cls, kappa=1., *, return_dynamics=False):
     """Smoothed true positions (B, T, 3) and their standard deviations, from each track's own model.
 
     Each track uses the motion model it was classified as, with its fitted parameters; the
@@ -549,24 +600,30 @@ def refine_positions(data, fit, cls, kappa=1.):
     the model does not expect is spread over a few frames.
     """
     obs = torch.as_tensor(data['obs']); mask = torch.as_tensor(data['mask'])
-    var = torch.as_tensor(data['var'])*torch.as_tensor(np.broadcast_to(np.asarray(kappa, float), (3,)))**2
+    var = _scaled_variances(data, kappa)
     g = lambda k: torch.as_tensor(np.asarray(fit[k], float))
     args = {'brownian': dict(d=g('d_brownian')),
             'confined': dict(d=g('d_confined'), l=g('l_confined'), q=g('q_confined')),
             'directed': dict(d=g('d_directed'), q=g('q_directed'), v=g('v_directed'))}
-    B = obs.shape[0]
-    e = {m: (g(f'e_{m}') if f'e_{m}' in fit else torch.ones(B)) for m in args}     # per-track error factors
+    e = torch.as_tensor(_track_error_factors(fit, cls))
     r = np.array(data['obs'], float); sd = np.sqrt(np.array(var))
+    if return_dynamics:
+        parameters = np.empty((len(cls), len(REFINEMENT_DYNAMICS)))
+        parameters[:, 5:] = e.numpy()[:, None] * np.broadcast_to(kappa, (3,))
     with torch.no_grad():
         for model, p in args.items():
             sel = np.flatnonzero(cls == model)
             if not len(sel):
                 continue
             i = torch.as_tensor(sel)
-            _, _, rs, rv = _kalman(model, obs[i], var[i]*(e[model][i]**2)[:, None, None], mask[i],
-                                   **{k: v[i] for k, v in p.items()}, smooth=True, positions=True)
+            dynamics = _single_dynamics(model, **{k: v[i] for k, v in p.items()})
+            _, _, rs, rv = _kalman_lin(obs[i], var[i]*(e[i]**2)[:, None, None], mask[i],
+                                       *dynamics, smooth=True, positions=True)
             r[sel], sd[sel] = rs.numpy(), np.sqrt(rv.numpy())
-    return r, sd
+            if return_dynamics:
+                a, b, q00, q11, _, initial = dynamics
+                parameters[sel, :5] = torch.cat((a, b, q00, q11, initial), dim=1).numpy()
+    return (r, sd, parameters) if return_dynamics else (r, sd)
 
 
 # ------------------------------------------------------------------ two-state switching model
@@ -596,9 +653,8 @@ def _imm(obs, var, mask, d_still, d_move, q, v, p_sm, p_ms, keep=False):
     col = lambda x: torch.as_tensor(x, dtype=obs.dtype).reshape(-1, 1).expand(B, 1)
     Q00 = torch.stack([col(d_still**2), col(d_move**2)], 1)                     # (B, 2, 1)
     Q11 = torch.stack([(v*v)[:, None], (q*q)[:, None]], 1)                      # (B, 2, 1)
-    # missing frames: huge measurement variance (update is a no-op) and no likelihood term
     maskf = mask.to(obs.dtype)
-    veff = torch.where(mask[..., None], var, torch.full_like(var, BIG_VAR))
+    var = torch.where(mask[..., None], var, 0.)
     ll = torch.zeros(B)
     rec = dict(filt=[mu], pred=[mu], lik=[torch.ones(B, 2)], vel=[m1[:, 1]]) if keep else None
     for t in range(1, T):
@@ -620,15 +676,14 @@ def _imm(obs, var, mask, d_still, d_move, q, v, p_sm, p_ms, keep=False):
         pp01 = (q01+bst*q11)*keepv
         pp11 = q11*keepv+Q11
         # update
-        S = pp00+veff[:, t][:, None]
-        e = obs[:, t][:, None]-pm0
+        e, S, logS = _innovation(obs[:, t, None], pm0, pp00+var[:, t, None], mask[:, t, None, None])
         k0, k1 = pp00/S, pp01/S
         m0 = pm0+k0*e
         m1 = pm1+k1*e
         p00 = pp00*(1-k0)
         p01 = pp01*(1-k0)
         p11 = pp11-k1*pp01
-        logL = -.5*maskf[:, t, None]*((torch.log(S)+e*e/S).sum(-1)+A*LOG2PI)      # (B, 2)
+        logL = -.5*((logS+e*e/S).sum(-1)+maskf[:, t, None]*A*LOG2PI)      # (B, 2)
         shift = logL.max(-1, keepdim=True).values
         joint = c*torch.exp(logL-shift)
         tot = joint.sum(-1)
@@ -690,7 +745,8 @@ def fit_switching(data, steps=100, lr=.05, kappa=1., d_track=None, method='lbfgs
     than others is not mistaken for a moving one. Without it, one step size is fitted for all.
     e_track: each track's factor on its localization errors (from the same fit), likewise.
     """
-    obs = torch.as_tensor(data['obs']); var = torch.as_tensor(data['var'])*torch.as_tensor(np.broadcast_to(np.asarray(kappa, float), (3,)))**2
+    obs = torch.as_tensor(data['obs'])
+    var = _scaled_variances(data, kappa)
     if e_track is not None:
         var = var*torch.as_tensor(np.asarray(e_track, float))[:, None, None]**2
     mask = torch.as_tensor(data['mask'])
@@ -1107,7 +1163,7 @@ class MultiStateModel:
         maskf = mask.to(obs.dtype)
         if self.e_track is not None:                                           # per-track error factors
             var = var*(self.e_track**2)[:, None, None]
-        veff = torch.where(mask[..., None], var, torch.full_like(var, BIG_VAR))
+        var = torch.where(mask[..., None], var, 0.)
         e2 = (p['e']**2)[None, :, None, None] if p['e'] is not None else 1.    # per-state error factors
         ll = torch.zeros(B)
         isD_h = torch.tensor([float(s == 'directed') for s in self.states])[None, :, None]
@@ -1159,13 +1215,12 @@ class MultiStateModel:
             pp_rr = aa*Prr+ab2*Prh+bb*Phh+q00
             pp_rh = a*Prh+b*Phh
             pp_hh = Phh+q11
-            # update (missing frames: veff huge, so the gain is ~0)
-            S = pp_rr+veff[:, t][:, None, None]*e2
-            e = obs[:, t][:, None, None]-pm_r
+            e, S, logS = _innovation(obs[:, t, None, None], pm_r, pp_rr+var[:, t, None, None]*e2,
+                                     mask[:, t, None, None, None])
             k_r, k_h = pp_rr/S, pp_rh/S
             mr, mh = pm_r+k_r*e, pm_h+k_h*e
             Prr, Prh, Phh = pp_rr*(1-k_r), pp_rh*(1-k_r), pp_hh-k_h*pp_rh
-            logL = -.5*maskf[:, t, None, None]*((torch.log(S)+e*e/S).sum(-1)+A*LOG2PI)   # (B, K, M)
+            logL = -.5*((logS+e*e/S).sum(-1)+maskf[:, t, None, None]*A*LOG2PI)   # (B, K, M)
             lg = logL+torch.log(c.clamp_min(1e-300))
             lse = torch.logsumexp(lg.reshape(B, H), 1)
             ll = ll+lse
@@ -1207,7 +1262,7 @@ class MultiStateModel:
         if self.e_track is not None:
             var = var*(self.e_track**2)[:, None, None]
         maskf = mask.to(obs.dtype)
-        veff = torch.where(mask[..., None], var, torch.full_like(var, BIG_VAR))
+        var = torch.where(mask[..., None], var, 0.)
         e2 = (p['e']**2)[None, :, None] if p['e'] is not None else 1.
         ax = 'xyzsabc' if self.other else 'xyzs'
         W = ax[4:]                                                                 # side-state velocity (a, b, c)
@@ -1299,12 +1354,12 @@ class MultiStateModel:
             logL = torch.zeros(B, K, M)
             for a in range(3):
                 ca = ax[a]
-                S = (P[ca*2]+veff[:, t, a][:, None, None]*e2).clamp_min(1e-12)
-                e = obs[:, t, a][:, None, None]-m[ca]
+                variance = (P[ca*2]+var[:, t, a, None, None]*e2).clamp_min(1e-12)
+                e, S, logS = _innovation(obs[:, t, a, None, None], m[ca], variance, mask[:, t, None, None])
                 col = {c: P[kc(c, ca)] for c in ax}                                 # Cov(c, measured axis)
                 m = {c: m[c]+col[c]/S*e for c in ax}
                 P = {kk: P[kk]-col[kk[0]]*col[kk[1]]/S for kk in KEYS}
-                logL = logL-.5*maskf[:, t, None, None]*(torch.log(S)+e*e/S+LOG2PI)
+                logL = logL-.5*(logS+e*e/S+maskf[:, t, None, None]*LOG2PI)
             lg = logL+torch.log(c_.clamp_min(1e-300))
             lse = torch.logsumexp(lg.reshape(B, H), 1)
             ll = ll+lse
@@ -1351,6 +1406,8 @@ class MultiStateModel:
         (slow; run() is its exact reduced form). Kept for the unit test."""
         if self.error == 'state':
             raise NotImplementedError('the dense reference has no per-state error factors')
+        obs = torch.where(mask[..., None], obs, 0.)
+        var = torch.where(mask[..., None], var, 1.)
         if self.e_track is not None:
             var = var*(self.e_track**2)[:, None, None]
         B, T, A = obs.shape
@@ -1450,7 +1507,7 @@ class MultiStateModel:
         curvature memory) while a run still improves the ll by > 1 -- it can stop early after a poor
         line search, far from the optimum."""
         obs = torch.as_tensor(data['obs']); mask = torch.as_tensor(data['mask'])
-        var = torch.as_tensor(data['var'])*torch.as_tensor(np.broadcast_to(np.asarray(kappa, float), (3,)))**2
+        var = _scaled_variances(data, kappa)
         def loss():
             nll = -self.run(obs, var, mask).sum()
             if self.lifetime_prior:          # log-normal prior on each state's mean lifetime
@@ -1542,7 +1599,7 @@ def fit_stages(data, fit, cls, stages=DEFAULT_STAGES, kappa=1., other=True, stil
     direction), entered from and returning to that stage. Returns the model, per-frame state
     probabilities (B, T, K, or 2K with the side states K..2K-1) and the velocity (B, T, 3)."""
     kinds = tuple(STAGE_KINDS[s] for s in stages)
-    e_best = np.select([cls == 'confined', cls == 'directed'], [fit['e_confined'], fit['e_directed']], fit['e_brownian'])
+    e_best = _track_error_factors(fit, cls)
     # the diffusive stages' step sizes may not exceed what still beads show (by default the median of
     # the Brownian beads' fits): otherwise a still stage with a large step becomes a catch-all for moving
     # beads (with the 90th percentile, the 20x cells fit ended in that optimum, ll 16894 against 47004).
@@ -1576,19 +1633,106 @@ def fit_stages(data, fit, cls, stages=DEFAULT_STAGES, kappa=1., other=True, stil
     return model, post, vel
 
 
+def _save_movie_summary(results, name, summary, *, staged=(), source_version=None):
+    """Publish one movie's outcome, retaining a previous fit when no track qualifies."""
+    path = results/'track_motion_summary.json'
+    with result_publish_lock(results):
+        run_info = results/'run_info.json'
+        require_localizations_ready(results, json.loads(run_info.read_text()) if run_info.is_file() else {}, name)
+        entries = json.loads(path.read_text()) if path.exists() else {}
+        marker = motion_publish_marker(results, name)
+        if source_version is not None:
+            source = results/f'{name}_localizations.csv'
+            if file_version(source) != source_version:
+                raise ValueError(f'{name}: localizations changed during motion analysis; rerun on the current file')
+            summary['source_sha256'] = content_sha256(source, source_version)
+        skipped = summary.get('status') == 'skipped'
+        old = entries.get(name, {})
+        tables = (results/f'{name}_track_motion.csv', results/f'{name}_motion_states.csv')
+        # Older writers leave an empty marker while replacing a fitted pair. A skip records
+        # its archive before the first move so a retry, including a successful fit, can finish it.
+        pending = marker.read_text(encoding='utf-8') if marker.exists() else ''
+        archive = json.loads(pending) if pending else None
+        if not archive and skipped and any(table.exists() for table in tables):
+            archive = dict(id=uuid4().hex, incomplete=marker.exists() or not all(t.is_file() for t in tables))
+            write_json_atomic(marker, archive)
+        if archive:
+            relative = Path('previous_motion')/UUID(archive['id']).hex
+            folder = results/relative
+            folder.mkdir(parents=True, exist_ok=True)
+            previous_report = folder/'track_motion_summary.json'
+            if not previous_report.exists():
+                previous = {**old, 'status': 'incomplete'} if archive['incomplete'] else old
+                write_json_atomic(previous_report, {name: previous})
+            for table in tables:
+                if table.exists():
+                    replace_output(table, folder/table.name)
+            if skipped:
+                summary['previous_fit_folder'] = relative.as_posix()
+        elif skipped and old.get('previous_fit_folder'):
+            summary['previous_fit_folder'] = old['previous_fit_folder']
+        if staged:
+            summary['table_sha256'] = {table.name: content_sha256(table, file_version(table)) for table in staged}
+            marker.write_bytes(b'')  # existing readers honor a marker of either kind
+            for table in staged:
+                replace_output(table, results/table.name)
+        entries[name] = summary
+        write_json_atomic(path, entries)
+        marker.unlink(missing_ok=True)
+
+
 def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', alpha=.05, kappa=None, min_points=10,
-            stages=None):
+            stages=None, max_error_scale=4., use_run_timing=False):
     """stages: None (the two-state moving/still model) or a sequence of stage names (see STAGE_KINDS),
     e.g. DEFAULT_STAGES for an indentation: the ordered-stages model instead."""
+    if frame_interval_ms is not None and not (math.isfinite(frame_interval_ms) and frame_interval_ms > 0):
+        raise ValueError('frame interval must be finite and greater than zero (ms)')
+    if use_run_timing and frame_interval_ms is not None:
+        raise ValueError('select either the saved acquisition timing or a shared frame interval')
     results = Path(results)
     info = json.loads((results/'run_info.json').read_text())
-    px = float(info['pixel_size_um'])
+    require_localizations_ready(results, info, movie)
+    reflect_stages = bool(stages) and not z_is_up(result_z_convention(results, info))
     movies = [movie] if movie else list(info['movies'])
     summaries = {}
     for name in movies:
+        px, pixel_source = movie_pixel_calibration(results, name, info)
+        saved_ms, saved_source = run_motion_timing(info, name)
+        interval_ms = saved_ms if use_run_timing else frame_interval_ms
+        if interval_ms is not None and not (type(interval_ms) in (int, float) and math.isfinite(interval_ms) and interval_ms > 0):
+            raise ValueError(f'{name}: invalid frame interval in milliseconds: {interval_ms}')
+        interval_source = saved_source if interval_ms is not None and interval_ms == saved_ms else None
+        if interval_ms is not None and not interval_source:
+            camera_ms, camera_source = camera_interval_assumption(results, name, info)
+            if interval_ms == camera_ms:
+                interval_source = camera_source
+            movie_record = info['movies'].get(name) if isinstance(info['movies'], dict) else None
+            if isinstance(movie_record, dict) and movie_record.get('path'):
+                timestamps = recorded_timing(movie_record['path'])
+                if timestamps and math.isclose(timestamps['mean_interval_ms'], interval_ms, rel_tol=1e-12):
+                    interval_source = 'measured from movie frame timestamps'
         csv = results/f'{name}_localizations.csv'
-        data = load_tracks(csv, px, coords, min_points)
-        scale = estimate_error_scale(data) if kappa is None else np.broadcast_to(np.asarray(kappa, float), (3,))
+        source_version = file_version(csv)
+        try:
+            data = load_tracks(csv, px, coords, min_points)
+        except NoEligibleTracks as exc:
+            summaries[name] = dict(status='skipped', tracks=0, min_points=min_points, coordinates=coords, pixel_size_um=px, pixel_size_source=pixel_source,
+                                   frame_interval_ms=interval_ms, frame_interval_source=interval_source, source_version=list(source_version[:2]),
+                                   reason=str(exc))
+            _save_movie_summary(results, name, summaries[name], source_version=source_version)
+            if movie is not None:
+                raise
+            print(f'{name}: skipping motion analysis: {exc}', flush=True)
+            continue
+        if reflect_stages:
+            data['obs'][..., 2] *= -1  # the directed indentation prior uses physical height (+z upward)
+        scale_details = None
+        if kappa is None:
+            scale, scale_details = estimate_error_scale(data, max_scale=max_error_scale, return_details=True)
+        else:
+            scale = np.broadcast_to(np.asarray(kappa, float), (3,))
+            if not (np.isfinite(scale).all() and (scale > 0).all()):
+                raise ValueError('localization error scale must be finite and positive')
         fit = fit_single_models(data, kappa=scale)
         cls, rho_c, rho_d = classify(fit, alpha)
         staged = None
@@ -1606,8 +1750,8 @@ def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', al
             sw = None
         else:
             sw, p_move, vel = fit_switching(data, kappa=scale, d_track=fit['d_directed'], e_track=fit.get('e_directed'))
-        ref, ref_sd = refine_positions(data, fit, cls, kappa=scale)
-        dt = frame_interval_ms/1000 if frame_interval_ms else None
+        ref, ref_sd, dynamics = refine_positions(data, fit, cls, kappa=scale, return_dynamics=True)
+        dt = interval_ms/1000 if interval_ms else None
         per_s = (lambda x, p=1: x/dt**p) if dt else (lambda x, p=1: x)
         unit_t = 's' if dt else 'frame'
         m = data['mask']
@@ -1629,18 +1773,20 @@ def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', al
                 frames_moving=int((pm > .5).sum()), fraction_moving=float((pm > .5).mean()),
                 moving_from=int(moving[0]) if len(moving) else -1, moving_to=int(moving[-1]) if len(moving) else -1,
                 speed_while_moving=float(per_s(sp[pm > .5].mean())) if (pm > .5).any() else float('nan')))
+            rows[-1].update(zip(REFINEMENT_DYNAMICS, dynamics[b]))
+            rows[-1]['refine_pixel_size_um'] = px
             if staged:          # the frame each stage was entered (most probable stage per frame; -1: never)
                 st = staged['post'][b][m[b]].argmax(-1)
                 for i, s in enumerate(staged['stages'][1:], 1):
                     rows[-1][f'stage{i+1}_{s}_from'] = int(frames[np.argmax(st == i)]) if (st == i).any() else -1
                 rows[-1]['frames_other_moving'] = int((staged['p_other'][b][m[b]] > .5).sum())
-        header = list(rows[0])
-        np.savetxt(results/f'{name}_track_motion.csv', np.array([[r[h] for h in header] for r in rows], dtype=object),
-                   fmt='%s', delimiter=',', header=','.join(header), comments='')
         # refined positions as shifts from the analysed coordinates (x, y in px, z in µm), so they can be
         # added to any coordinate set (raw, corrected, stabilized), plus their standard deviations
         to_px = np.array([1/px, 1/px, 1.])
         shift, sd = (ref-data['obs'])*to_px, ref_sd*to_px
+        if reflect_stages:
+            vel[..., 2] *= -1
+            shift[..., 2] *= -1  # stored vectors must add to the source table in its own convention
         states = []
         K = len(staged['stages']) if staged else 0
         for b, tid in enumerate(data['ids']):
@@ -1654,20 +1800,27 @@ def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', al
                                *(float(per_s(x)) for x in v), *shift[b, t], *sd[b, t], *extra))
         header = ('frame_number,track_number,p_moving,vx,vy,vz,'
                   'refine_dx_px,refine_dy_px,refine_dz_um,refined_sd_x_px,refined_sd_y_px,refined_sd_z_um')
-        fmt = ['%d', '%d', '%.4f']+['%.5g']*9
+        fmt = ['%d', '%d', '%.17g']+['%.5g']*9
         if staged:
             header += ',stage,'+','.join(f'p_stage{i+1}' for i in range(K))+',p_other'
-            fmt += ['%d']+['%.4f']*(K+1)
-        np.savetxt(results/f'{name}_motion_states.csv', np.array(states), fmt=fmt, delimiter=',', header=header, comments='')
-        raw_sd = np.sqrt(data['var']*np.asarray(scale)**2)*to_px
+            fmt += ['%d']+['%.17g']*(K+1)
+        raw_sd = np.sqrt(data['var'])*scale*to_px*_track_error_factors(fit, cls)[:, None, None]
         refined = dict(model='each track\'s own aTrack model (Kalman filter + RTS smoother)',
+                       displacement_covariance='Per-track refine_f00/f01 define the position transition, with hidden-state '
+                          'transition [0,1]. refine_q00/q11 are the one-frame process variances in physical units, '
+                          'refine_initial_p11 is the starting hidden-state variance and refine_error_scale_x/y/z '
+                          'multiply the measurement SDs. These parameters retain their per-frame units for every time base.',
                        median_sd_before_xyz=[float(np.median(raw_sd[..., a][m])) for a in range(3)],
                        median_sd_after_xyz=[float(np.median(sd[..., a][m])) for a in range(3)],
-                       units='x, y in px; z in µm')
+                       units='x, y in px; z in µm',
+                       before_sd_source='measurement SD used by the smoother, including axis and track error factors')
         counts = {k: int((cls == k).sum()) for k in ('brownian', 'confined', 'directed')}
         summaries[name] = dict(
-            tracks=len(data['ids']), classes=counts, alpha=alpha, coordinates=coords, time_unit=unit_t,
+            tracks=len(data['ids']), min_points=min_points, classes=counts, alpha=alpha, coordinates=coords, time_unit=unit_t,
+            frame_interval_ms=interval_ms, pixel_size_um=px, pixel_size_source=pixel_source,
+            frame_interval_source=interval_source,
             localization_error_scale_xyz=[round(float(k), 3) for k in scale],
+            error_scale_estimation=scale_details,
             error_scale_source='estimated from the step anticorrelation' if kappa is None else 'given',
             units=f'D in µm²/{unit_t}; speeds in µm/{unit_t}; step lengths d in µm per frame',
             refined_positions=refined,
@@ -1678,7 +1831,7 @@ def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', al
         if staged:
             lab = [staged['label'][b][m[b]] for b in range(len(data['ids']))]
             st_all = np.concatenate(lab)
-            summaries[name]['stages'] = dict(names=staged['names'], model=staged['model'],
+            summaries[name]['stages'] = dict(names=staged['names'], model=staged['model'], direction_z_convention='up',
                                              labels='per frame: the most probable stage, or "other moving" (last) '
                                                     'when directed motion unrelated to the sequence is more likely than not',
                                              fraction_of_localizations=[float((st_all == i).mean()) for i in range(K+1)],
@@ -1690,7 +1843,15 @@ def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', al
                                                       mean_moving_duration_frames=1/sw['p_ms'], mean_still_duration_frames=1/sw['p_sm'])
             print(f"{name}: {counts} | moving state: step {sw['d_move']:.3f} µm, velocity change {sw['q']:.3f} µm/frame, "
                   f"still -> moving {sw['p_sm']:.4f}/frame, moving -> still {sw['p_ms']:.3f}/frame", flush=True)
-    (results/'track_motion_summary.json').write_text(json.dumps(summaries, indent=2))
+        with TemporaryDirectory(dir=results, prefix='.motion-') as staging:
+            track_file = Path(staging)/f'{name}_track_motion.csv'
+            states_file = Path(staging)/f'{name}_motion_states.csv'
+            fields = list(rows[0])
+            np.savetxt(track_file, np.array([[r[h] for h in fields] for r in rows], dtype=object),
+                       fmt='%s', delimiter=',', header=','.join(fields), comments='')
+            np.savetxt(states_file, np.array(states), fmt=fmt, delimiter=',', header=header, comments='')
+            _save_movie_summary(results, name, summaries[name], staged=(track_file, states_file),
+                                source_version=source_version)
     return summaries
 
 
@@ -1698,11 +1859,15 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('results', type=Path)
     ap.add_argument('--movie')
-    ap.add_argument('--frame-interval', type=float, help='ms between frames (reports D in µm²/s and speeds in µm/s)')
+    timing = ap.add_mutually_exclusive_group()
+    timing.add_argument('--frame-interval', type=float, help='ms between frames (reports D in µm²/s and speeds in µm/s)')
+    timing.add_argument('--use-run-timing', action='store_true', help="use the interval saved for each movie in run_info.json")
     ap.add_argument('--coords', choices=['stabilized', 'corrected', 'raw'], default='stabilized')
     ap.add_argument('--alpha', type=float, default=.05, help='likelihood-ratio threshold (aTrack default 0.05)')
     ap.add_argument('--error-scale', type=float, help='multiply the reported localization errors by this '
                                                        '(default: estimated per axis from the data)')
+    ap.add_argument('--max-error-scale', type=float, default=4.,
+                    help='upper limit for the automatic per-axis localization error scale (default: 4)')
     ap.add_argument('--min-points', type=int, default=10)
     ap.add_argument('--stages', help='ordered stages instead of the two-state moving/still model: comma-separated names '
                                      f'from {sorted(STAGE_KINDS)}, or "indentation" for {",".join(DEFAULT_STAGES)}')
@@ -1713,7 +1878,13 @@ def main(argv=None):
         bad = [s for s in stages if s not in STAGE_KINDS]
         if bad or len(stages) < 2:
             ap.error(f'--stages: unknown or too few stage names {bad or stages}')
-    analyse(a.results, a.movie, a.frame_interval, a.coords, a.alpha, a.error_scale, a.min_points, stages)
+    try:
+        summaries = analyse(a.results, a.movie, a.frame_interval, a.coords, a.alpha, a.error_scale, a.min_points, stages,
+                            max_error_scale=a.max_error_scale, use_run_timing=a.use_run_timing)
+        if not any(s.get('status') != 'skipped' for s in summaries.values()):
+            ap.exit(MOTION_NO_ELIGIBLE_TRACKS, 'No movie had an eligible track for motion analysis.\n')
+    except NoEligibleTracks as exc:
+        ap.exit(MOTION_NO_ELIGIBLE_TRACKS, f'{exc}\n')
 
 
 if __name__ == '__main__':

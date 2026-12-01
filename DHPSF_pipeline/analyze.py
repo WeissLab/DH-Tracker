@@ -25,12 +25,17 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
 import pipeline as P
 import user_settings
+from acquisition_metadata import (MOVIE_TIMING_MODES, camera_acquisition, micromanager_roi, mm_metadata, movie_timing_options,
+                                  retained_frame_spacing, sidecar_metadata, tiff_stem)
+from camera_matching import resolve_camera
+from result_io import OutputBusy, analysis_output_lock, create_run_directory
 
 ROOT = Path(__file__).resolve().parent
 OBJECTIVE_PIXEL_UM = {10: .63, 20: .325}      # measured with a USAF target (READMEfile.txt)
@@ -57,56 +62,37 @@ def keep_awake():
 
 def clean_name(path):
     """File name without its TIFF extensions ('cells_0.5ms_1.ome.tif' -> 'cells_0_5ms_1')."""
-    stem = re.sub(r'(\.ome)?\.tiff?$', '', Path(path).name, flags=re.I).replace('_MMStack_Pos0', '')
-    return re.sub(r'[^A-Za-z0-9_-]+', '_', stem).strip('_') or 'movie'
-
-
-def mm_metadata(path):
-    """Micro-Manager facts embedded in an OME-TIFF: frame interval, crop ROI, sensor width, exposure."""
-    out = {}
-    try:
-        import tifffile
-        with tifffile.TiffFile(str(path)) as t:
-            if not t.is_micromanager:
-                return out
-            summary = (t.micromanager_metadata or {}).get('Summary', {}) or {}
-            if summary.get('Interval_ms'):
-                out['interval_ms'] = float(summary['Interval_ms'])
-            tag = t.pages[0].tags.get('MicroManagerMetadata')
-            frame = tag.value if tag is not None and isinstance(tag.value, dict) else {}
-            m = re.fullmatch(r'(\d+)-(\d+)-(\d+)-(\d+)', str(frame.get('ROI', '')))
-            if m:
-                out['roi'] = [int(v) for v in m.groups()]
-            for key, name in (('Camera-1-X-dimension', 'sensor_width_px'), ('Exposure-ms', 'exposure_ms')):
-                try:
-                    out[name] = float(frame[key])
-                except (KeyError, TypeError, ValueError):
-                    pass
-    except Exception:
-        pass
-    return out
+    return re.sub(r'[^A-Za-z0-9_-]+', '_', tiff_stem(path)).strip('_') or 'movie'
 
 
 def guess_z_step(path, meta=None):
     """(µm per calibration plane, how it was found) from the stage speed in the name ('25ums') times the
     frame interval (embedded Micro-Manager metadata, or '0.04s' in the name); (None, reason) if unknown."""
-    name = Path(path).name
-    speed = re.search(r'(?<![\d.])(\d+(?:\.\d+)?)\s*um/?s', name, re.I)
+    source, stride = retained_frame_spacing(path)
+    names = (source or '', tiff_stem(path))
+    pattern = re.compile(r'(?<![\d.])(\d+(?:\.\d+)?)\s*um/?s', re.I)
+    speed = next((match for name in names if (match := pattern.search(name))), None)
     if not speed:
         return None, 'no stage speed (e.g. "25ums") in the file name'
+    if stride is None:
+        return None, 'retained source frames have irregular or unreadable spacing'
     meta = mm_metadata(path) if meta is None else meta
     side = sidecar_interval_ms(path)
-    if meta.get('interval_ms'):
+    if meta.get('interval_ms') and np.isfinite(meta['interval_ms']) and meta['interval_ms'] > 0:
         interval, src = meta['interval_ms']/1000, 'frame interval from the file metadata'
     elif side:   # e.g. a processed copy (*_corrected.tif) that lost the embedded metadata
         interval, src = side[0]/1000, f'frame interval from {side[1]}'
     else:
-        m = re.search(r'(?<![\d.])(\d*\.?\d+)\s*s(?:_|$)', name)
+        pattern = re.compile(r'(?<![\d.])(\d*\.?\d+)\s*s(?:_|$)', re.I)
+        m = next((match for name in names if (match := pattern.search(name))), None)
         if not m:
             return None, 'no frame interval in the metadata or file name'
         interval, src = float(m.group(1)), 'frame interval from the file name'
-    step = float(speed.group(1))*interval
-    return round(step, 4), f'stage speed {speed.group(1)} µm/s from the file name × {src} ({interval*1000:g} ms)'
+    step = float(speed.group(1))*interval*stride
+    note = f'stage speed {speed.group(1)} µm/s from the acquisition name × {src} ({interval*1000:g} ms)'
+    if stride > 1:
+        note += f' × {stride} source frames per retained plane'
+    return (step, note) if np.isfinite(step) and step > 0 else (None, 'invalid stage speed or acquisition interval')
 
 
 def guess_objective(path):
@@ -119,40 +105,14 @@ def guess_objective(path):
     return None
 
 
-def sidecar_metadata(path):
-    """Micro-Manager *_metadata.txt files that belong to this TIFF (same base name before _MMStack / _crop)."""
-    path = Path(path)
-    base = re.split(r'_(MMStack|crop|cropped)', path.name.split('.')[0])[0]
-    out = []
-    for meta in sorted(path.parent.glob('*_metadata.txt')):
-        mbase = re.split(r'_(MMStack|crop|cropped)', meta.name.replace('_metadata.txt', ''))[0]
-        if mbase and (mbase == base or base.startswith(mbase) or mbase.startswith(base)):
-            out.append(meta)
-    return out
-
-
 def sidecar_interval_ms(path):
     """(frame interval in ms, file name) from a matching *_metadata.txt, or None."""
     for meta in sidecar_metadata(path):
         with open(meta, encoding='utf-8', errors='ignore') as fh:
             for line in fh:
-                m = re.search(r'"Interval_ms"\s*:\s*([0-9.]+)', line)
-                if m and float(m.group(1)) > 0:
+                m = re.search(r'"Interval_ms"\s*:\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?=[,}]|$)', line)
+                if m and np.isfinite(float(m.group(1))) and float(m.group(1)) > 0:
                     return float(m.group(1)), meta.name
-    return None
-
-
-def micromanager_roi(path, meta=None):
-    """[x, y, w, h] of the camera ROI: embedded Micro-Manager metadata, else a matching *_metadata.txt, else None."""
-    meta = mm_metadata(path) if meta is None else meta
-    if meta.get('roi'):
-        return meta['roi']
-    for meta in sidecar_metadata(path):
-        with open(meta, encoding='utf-8', errors='ignore') as fh:
-            for line in fh:
-                m = re.search(r'"ROI"\s*:\s*"(\d+)-(\d+)-(\d+)-(\d+)"', line)
-                if m:
-                    return [int(v) for v in m.groups()]
     return None
 
 
@@ -176,15 +136,17 @@ def objective_source(path):
 
 def inspect(path):
     reader = P.stack_reader(path)
-    frames, (h, w) = P.frame_count(path), reader.shape[-2:]
+    frames, h, w = reader.shape
     objective = guess_objective(path)
     meta = mm_metadata(path)
     z_step, z_step_source = guess_z_step(path, meta)
+    acquisition = camera_acquisition(path)
     return dict(path=str(Path(path).resolve()), frames=int(frames), height=int(h), width=int(w),
                 dtype=str(getattr(reader, 'dtype', 'uint16')), objective_guess=f'{objective}x' if objective else None,
                 objective_source=objective_source(path) if objective else None,
                 pixel_size_guess_um=OBJECTIVE_PIXEL_UM.get(objective), micromanager_roi=micromanager_roi(path, meta),
-                sensor_width_px=meta.get('sensor_width_px'), exposure_ms=meta.get('exposure_ms'),
+                sensor_width_px=meta.get('sensor_width_px'), exposure_ms=acquisition['exposure_ms'], exposure_source=acquisition['exposure_source'],
+                **movie_timing_options(path),
                 z_step_guess_um=z_step, z_step_source=z_step_source,
                 suggested_planes=suggested_planes(frames, objective, z_step or 1.))
 
@@ -278,9 +240,18 @@ def recent_calibrations(limit=8):
     return out
 
 
-def check_movie(path):
+def camera_fit_settings(path, camera, sensor_size=None):
+    if not camera:
+        return {}, None
+    record = resolve_camera(camera, path)
+    x, y = P.image_offset(path, sensor_size or P.Config().sensor_size_px)
+    return dict(noise_model='poisson', camera_file=record['map']['file'], camera_offset_x=x, camera_offset_y=y), record
+
+
+def check_movie(path, camera=None, sensor_size=None):
     """Quick brightness check of a movie on 3 frames: bright (standard settings) or dim (dim-data settings)."""
-    beads, snr = signal_check(path, DIM_SETTINGS, frames=3, workers=3, crop=1024)
+    settings, record = camera_fit_settings(path, camera, sensor_size)
+    beads, snr = signal_check(path, {**DIM_SETTINGS, **settings}, frames=3, workers=3, crop=1024)
     dim = snr < DIM_SNR
     obj = guess_objective(path)
     if beads < 3:
@@ -290,7 +261,7 @@ def check_movie(path):
     else:
         verdict, message = 'bright', f'Bright (median lobe SNR {snr:.1f}). ~{beads:.0f} beads per frame.'
     return dict(verdict=verdict, message=message, beads_per_frame=beads, median_snr=snr, dim=bool(dim),
-                objective_guess=f'{obj}x' if obj else None)
+                objective_guess=f'{obj}x' if obj else None, camera_calibration=record)
 
 
 def _probe_angles(task):
@@ -305,13 +276,17 @@ def _probe_angles(task):
     return len(rows), rows[:, P.C['minLobeSNR']].tolist(), angle
 
 
-def preview(path, frame):
+def preview(path, frame, camera=None, sensor_size=None):
     """Detections on one frame with a permissive threshold; each bead carries its own lobe SNR.
 
     A front end filters by SNR instantly (e.g. a slider) instead of re-detecting.
     """
     index = int(frame)-1
-    cfg = P.Config(min_snr=1.5)
+    count = P.frame_count(path)
+    if not 0 <= index < count:
+        raise ValueError(f'preview frame must be between 1 and {count} for this movie')
+    settings, record = camera_fit_settings(path, camera, sensor_size)
+    cfg = P.Config(min_snr=1.5, **settings)
     image = P.read_frame(path, index)
     rows, stats = P.localize_image(image, cfg, None, index+1, seed=P.seed_image(path, index, cfg))
     snr = rows[:, P.C['minLobeSNR']]
@@ -320,7 +295,8 @@ def preview(path, frame):
     median = float(np.median(snr)) if len(snr) else 0.
     suggested = DIM_SETTINGS['min_snr'] if median < DIM_SNR else P.Config().min_snr
     return dict(frame=index+1, width=int(image.shape[1]), height=int(image.shape[0]), noise=float(stats['pixel_noise']),
-                median_snr=median, beads=beads, suggested_min_snr=suggested, default_min_snr=P.Config().min_snr)
+                median_snr=median, beads=beads, suggested_min_snr=suggested, default_min_snr=P.Config().min_snr,
+                camera_calibration=record)
 
 
 def _probe(task):
@@ -334,6 +310,8 @@ def _probe(task):
         sl = (slice(y0, y0+crop), slice(x0, x0+crop))
         scale = h*w/float(image[sl].size)
         image, seed = image[sl], (seed[sl] if seed is not None else None)
+        cfg.camera_offset_x += x0
+        cfg.camera_offset_y += y0
     rows, _ = P.localize_image(image, cfg, None, index+1, seed=seed)
     return len(rows)*scale, rows[:, P.C['minLobeSNR']].tolist()
 
@@ -350,6 +328,15 @@ def signal_check(path, settings, frames=3, workers=3, crop=None):
 
 
 def main(argv=None):
+    try:
+        with ExitStack() as resources:
+            return _main(argv, resources)
+    except OutputBusy as exc:
+        print(f'ERROR: {exc}', file=sys.stderr, flush=True)
+        return 1
+
+
+def _main(argv, resources):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('files', nargs='*', type=Path, help='CALIBRATION.tif MOVIE.tif [MOVIE2.tif ...]')
     ap.add_argument('--calibration', type=Path)
@@ -363,16 +350,20 @@ def main(argv=None):
     ap.add_argument('--calibration-planes', metavar='A:B',
                     help="calibration planes to use, 1-based inclusive (default: suggested from the objective; 'all')")
     ap.add_argument('--min-snr', type=float, help='minimum lobe SNR in the movies (overrides the automatic dim check)')
-    ap.add_argument('--camera', type=Path, help='camera.npz (camera_calibration.py): sCMOS maximum-likelihood fitting')
-    ap.add_argument('--pixel-size', type=float, help='µm per pixel (default: from the objective in the name)')
-    ap.add_argument('--z-step', type=float, help='µm between calibration planes (default: stage speed in the name × '
-                                                'frame interval, e.g. 25ums × 40 ms = 1 µm; else 1)')
-    ap.add_argument('--z-range', type=float, help='report z within +- this many µm (default: 75 for 10x, else all)')
+    ap.add_argument('--camera', type=Path, help='sCMOS fitter map for the movies, or a folder of exposure-matched maps')
+    ap.add_argument('--sensor-size', type=int, help='full sensor width in pixels (default: calibration metadata, otherwise 2048)')
+    ap.add_argument('--pixel-size', type=P.positive_scale, help='µm per pixel (default: from the objective in the name)')
+    ap.add_argument('--z-step', type=P.positive_scale, help='µm between calibration planes (default: stage speed × '
+                                                'frame interval, e.g. 25ums × 40 ms = 1 µm; required if unknown)')
+    ap.add_argument('--z-range', type=P.positive_scale, help='report z within +- this many µm (default: 75 for 10x, else all)')
     ap.add_argument('--true-depth', action='store_true',
                     help=f'report z as true depth in a watery sample imaged with an air objective (z x {WATER_AIR_SCALE}; '
                          'refractive-index focal shift, paraxial). Default: stage units')
-    ap.add_argument('--axial-scale', type=float, help='multiply reported z by this factor (overrides --true-depth)')
-    ap.add_argument('--frame-interval', type=float, help='ms between movie frames (motion results per second instead of per frame)')
+    ap.add_argument('--axial-scale', type=P.positive_scale, help='multiply reported z by this factor (overrides --true-depth)')
+    timing = ap.add_mutually_exclusive_group()
+    timing.add_argument('--frame-interval', type=P.positive_interval_ms, help='shared interval in ms between movie frames')
+    timing.add_argument('--movie-timing', choices=MOVIE_TIMING_MODES,
+                        help="use each movie's timestamps; lyndsey also allows exposure + 5 ms estimates for labelled 1024-pixel crops")
     ap.add_argument('--no-motion', action='store_true', help='skip the motion analysis of the tracks')
     ap.add_argument('--name', help='run name (default: first movie name)')
     ap.add_argument('--output', type=Path, help='output folder (default: DHPSF_pipeline/runs/<name>_<date-time>)')
@@ -382,13 +373,19 @@ def main(argv=None):
     ap.add_argument('--dim', choices=['auto', 'yes', 'no'], default='auto', help='dim-data settings (default: auto)')
     ap.add_argument('--open', action='store_true', help='open the results in the explorer when done')
     args = ap.parse_args(argv)
+    for path in (args.inspect, args.preview, args.check_calibration, args.check_movie, args.calibration,
+                 *args.files, *args.movie):
+        if path is not None:
+            resources.callback(P._READERS.pop, str(path.absolute()), None)
+    if args.sensor_size is not None and args.sensor_size < 1:
+        ap.error('--sensor-size must be a positive whole number of pixels')
 
     if args.inspect:
         print(json.dumps(inspect(args.inspect)))
         return 0
     if args.preview:
-        frame = args.frame or (P.frame_count(args.preview)+1)//2
-        print(json.dumps(preview(args.preview, frame)))
+        frame = args.frame if args.frame is not None else (P.frame_count(args.preview)+1)//2
+        print(json.dumps(preview(args.preview, frame, args.camera, args.sensor_size)))
         return 0
     if args.check_calibration:
         result = check_calibration(args.check_calibration)
@@ -396,7 +393,7 @@ def main(argv=None):
         print(json.dumps(result))
         return 0
     if args.check_movie:
-        print(json.dumps(check_movie(args.check_movie)))
+        print(json.dumps(check_movie(args.check_movie, args.camera, args.sensor_size)))
         return 0
     if args.recent_calibrations:
         print(json.dumps({'calibrations': recent_calibrations()}))
@@ -409,8 +406,14 @@ def main(argv=None):
     for f in [calibration, *movies]:
         if not Path(f).is_file():
             ap.error(f'file not found: {f}')
+    if args.calibration_planes is not None and args.calibration_planes.lower() != 'all':
+        try:
+            P.calibration_plane_range(args.calibration_planes, P.frame_count(calibration))
+        except ValueError as exc:
+            ap.error(str(exc))
 
-    guesses = {Path(f).name: guess_objective(f) for f in [calibration, *movies]}
+    movies = list(dict.fromkeys(Path(f).resolve() for f in movies))
+    guesses = {f: guess_objective(f) for f in [calibration, *movies]}
     known = {g for g in guesses.values() if g}
     if len(known) > 1 and not args.pixel_size:
         ap.error('the calibration and movies seem to come from different objectives ('
@@ -434,15 +437,21 @@ def main(argv=None):
         z_step_note = 'given'
     name = clean_name(args.name or movies[0])
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M')
-    out = (args.output or user_settings.results_dir()/f'{name}_{stamp}').resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    if args.output is None:
+        out = create_run_directory(user_settings.results_dir()/f'{name}_{stamp}').resolve()
+    else:
+        out = args.output.resolve()
+        out.mkdir(parents=True, exist_ok=True)
     status = args.status_file or out/'status.json'
+    resources.enter_context(analysis_output_lock(out))
     P.PROGRESS.open(status)
     P.PROGRESS.update('checking', 0., 'checking the calibration and movie signal', output=out)
     print(f'Output: {out}\nObjective: {objective or "unknown"}x, pixel size {pixel} µm, z step {args.z_step} µm '
           f'({z_step_note}), z range {"+-%g µm" % z_range if z_range else "full"}', flush=True)
 
     try:
+        sensor_size = args.sensor_size or cal_meta.get('sensor_width_px')
+        camera_settings = {movie: camera_fit_settings(movie, args.camera, sensor_size)[0] for movie in movies}
         # The calibration must be a z-scan, bright enough with the standard settings.
         check = check_calibration(calibration)
         print(f'Calibration check: {check["message"]}', flush=True)
@@ -454,9 +463,11 @@ def main(argv=None):
         used = set()
         for movie in movies:
             mname = clean_name(movie)
-            while mname in used:
-                mname += '_2'
-            used.add(mname)
+            base, suffix = mname, 2
+            while mname.casefold() in used:
+                mname = f'{base}_{suffix}'
+                suffix += 1
+            used.add(mname.casefold())
             names[movie] = mname
         if args.min_snr is not None:
             movie_settings = dict(min_snr=args.min_snr, recover_min_snr=min(P.Config().recover_min_snr, .75*args.min_snr))
@@ -466,7 +477,7 @@ def main(argv=None):
         elif args.dim == 'auto':
             # each movie on its own: a dim 1 ms movie next to a bright 5 ms one needs its own threshold
             for movie in movies:
-                _, movie_snr = signal_check(movie, DIM_SETTINGS, frames=3, workers=3)
+                _, movie_snr = signal_check(movie, {**DIM_SETTINGS, **camera_settings[movie]}, frames=3, workers=3)
                 dim = movie_snr < DIM_SNR
                 print(f'Movie check {names[movie]}: median lobe SNR {movie_snr:.1f}'
                       + (f' -> dim, using dim-data settings {DIM_SETTINGS}' if dim else ''), flush=True)
@@ -503,28 +514,22 @@ def main(argv=None):
             print(f'Calibration planes {planes} of {cal_frames}', flush=True)
         if movie_settings or per_movie:
             argv_p += ['--movie-config', json.dumps({**movie_settings, **({'per_movie': per_movie} if per_movie else {})})]
-        if cal_meta.get('sensor_width_px'):
-            argv_p += ['--sensor-size', str(int(cal_meta['sensor_width_px']))]
+        if sensor_size:
+            argv_p += ['--sensor-size', str(int(sensor_size))]
         if args.no_matlab:
             argv_p.append('--no-matlab')
         if args.no_motion:
             argv_p.append('--no-motion')
         if args.frame_interval:
             argv_p += ['--frame-interval', str(args.frame_interval)]
+        elif args.movie_timing:
+            argv_p += ['--movie-timing', args.movie_timing]
         if args.camera:
             argv_p += ['--camera', str(args.camera)]
             print(f'Camera noise model: {args.camera} (maximum-likelihood fitting)', flush=True)
         for movie in movies:
             mname = names[movie]
             argv_p += ['--movie', f'{mname}={movie}']
-            roi = micromanager_roi(movie)
-            h, w = P.stack_reader(movie).shape[-2:]
-            if roi and roi[2] == w and roi[3] == h:
-                argv_p += ['--offset', f'{mname}={roi[0]},{roi[1]}']
-        roi = micromanager_roi(calibration)
-        h, w = P.stack_reader(calibration).shape[-2:]
-        if roi and roi[2] == w and roi[3] == h:
-            argv_p += ['--offset', f'calibration={roi[0]},{roi[1]}']
         (out/'analyze_settings.json').write_text(json.dumps(dict(
             calibration=str(Path(calibration).resolve()), movies=[str(Path(m).resolve()) for m in movies],
             objective=objective, pixel_size_um=pixel, z_step_um=args.z_step, z_step_source=z_step_note, z_range_um=z_range,

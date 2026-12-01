@@ -55,79 +55,84 @@ if (-not $Target) {
     $Target = Choose-Folder (Join-Path ([Environment]::GetFolderPath("MyDocuments")) $Name)
 }
 $Target = [IO.Path]::GetFullPath($Target)
-$verFile = Join-Path $Target "version.txt"
-if ($Update -and (Test-Path $verFile) -and ((Get-Content $verFile -Raw).Trim() -eq $sha)) {
-    Say "$Name is up to date ($($sha.Substring(0,7)))."; exit 0
-}
-Say ""
-Say "$(if ($Update) {'Updating'} else {'Installing'}) $Name ($($sha.Substring(0,7))) in $Target"
-
-# ---- download and unpack (into a temporary folder first)
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("dhtracker_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-New-Item -ItemType Directory -Force $tmp | Out-Null
-try {
-    $zip = Join-Path $tmp "src.zip"
-    Say "Downloading from github.com/$Repo ..."
-    try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "https://github.com/$Repo/archive/$sha.zip" -OutFile $zip }
-    catch { Fail "Download failed ($($_.Exception.Message))." }
-    Expand-Archive -Path $zip -DestinationPath $tmp -Force
-    $src = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    if (-not $src -or -not (Test-Path (Join-Path $src.FullName "DHPSF_pipeline\analyze.py"))) { Fail "The download does not look like $Name." }
-    $oldReq = Join-Path $Target "DHPSF_pipeline\requirements.txt"
-    $oldHash = if (Test-Path $oldReq) { (Get-FileHash $oldReq).Hash } else { "" }
-    New-Item -ItemType Directory -Force $Target | Out-Null
-    # copy over the program files; results (runs\), calibration caches and anything else already there are kept
-    robocopy $src.FullName $Target /E /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) { Fail "Copying the files to $Target failed (robocopy code $LASTEXITCODE)." }
-    Set-Content -Path $verFile -Value $sha -Encoding ascii
-} finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-}
-$newHash = (Get-FileHash (Join-Path $Target "DHPSF_pipeline\requirements.txt")).Hash
-
-# ---- conda: offer Miniconda if there is none
-function Find-Conda {
-    if ($env:CONDA_EXE -and (Test-Path $env:CONDA_EXE)) { return $env:CONDA_EXE }
-    foreach ($d in "$env:USERPROFILE\miniconda3", "$env:USERPROFILE\anaconda3", "$env:LOCALAPPDATA\miniconda3",
-                   "$env:LOCALAPPDATA\anaconda3", "$env:ProgramData\miniconda3", "$env:ProgramData\anaconda3") {
-        if (Test-Path "$d\Scripts\conda.exe") { return "$d\Scripts\conda.exe" }
+function Install-Version {
+    $verFile = Join-Path $Target "version.txt"
+    $setupPending = Join-Path $Target ".dhtracker-setup-pending"
+    if ($Update -and -not (Test-Path -LiteralPath $setupPending) -and (Test-Path -LiteralPath $verFile) -and ([IO.File]::ReadAllText($verFile).Trim() -eq $sha)) {
+        Say "$Name is up to date ($($sha.Substring(0,7)))."; return
     }
-    $c = Get-Command conda.exe -ErrorAction SilentlyContinue
-    if ($c) { return $c.Source }
-    # conda lists every install and environment it made here (covers custom install folders)
-    $list = Join-Path $env:USERPROFILE ".conda\environments.txt"
-    if (Test-Path $list) {
-        # base installs only: an environment (…\envs\name) may contain its own conda.exe
-        foreach ($d in Get-Content $list) {
-            if ($d -and $d -notmatch '\\envs\\' -and (Test-Path "$d\Scripts\conda.exe")) { return "$d\Scripts\conda.exe" }
+    Say ""
+    Say "$(if ($Update) {'Updating'} else {'Installing'}) $Name ($($sha.Substring(0,7))) in $Target"
+
+    # ---- download and unpack (into a temporary folder first)
+    $tmpRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    $tmp = Join-Path $tmpRoot ("dhtracker_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $zip = Join-Path $tmp "src.zip"
+        Say "Downloading from github.com/$Repo ..."
+        try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "https://github.com/$Repo/archive/$sha.zip" -OutFile $zip }
+        catch { Fail "Download failed ($($_.Exception.Message))." }
+        Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+        $src = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
+        if (-not $src -or -not (Test-Path -LiteralPath (Join-Path $src.FullName "DHPSF_pipeline\analyze.py"))) { Fail "The download does not look like $Name." }
+        $oldReq = Join-Path $Target "DHPSF_pipeline\requirements.txt"
+        $requirements = [IO.File]::ReadAllText((Join-Path $src.FullName "DHPSF_pipeline\requirements.txt"))
+        $packagesChanged = -not [IO.File]::Exists($oldReq) -or [IO.File]::ReadAllText($oldReq) -cne $requirements
+        $unfinishedSetup = (Test-Path -LiteralPath $setupPending) -and ([IO.File]::ReadAllText($setupPending).Trim() -notmatch '^files-only [0-9a-f]{40}$')
+        $needsSetup = -not $Update -or $packagesChanged -or $unfinishedSetup
+        $pendingStep = if ($needsSetup) { 'setup' } else { 'files-only' }
+        Set-Content -LiteralPath $setupPending -Value "$pendingStep $sha" -Encoding ascii
+        # copy over the program files; results (runs\), calibration caches and anything else already there are kept
+        robocopy $src.FullName $Target /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD runs calibrations exports /XF version.txt setup_log.txt .dhtracker-python .dhtracker-setup-pending .dhtracker-install.lock | Out-Null
+        if ($LASTEXITCODE -ge 8) { Fail "Copying the files to $Target failed (robocopy code $LASTEXITCODE)." }
+    } finally {
+        $scratch = Get-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+        if ($scratch -and $scratch.Parent.FullName -eq $tmpRoot -and $scratch.FullName -eq $tmp -and
+            -not ($scratch.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $scratch.FullName -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-    return $null
-}
-if (-not (Find-Conda)) {
+
+    # ---- conda: offer Miniconda if there is none
+    $condaFinder = Join-Path $Target 'conda.ps1'
+    if ($needsSetup -and -not (& $condaFinder)) {
+        Say ""
+        Say "$Name needs Miniconda (free) for its Python packages, and it is not installed."
+        $a = Read-Host "Install Miniconda now with winget? [Y/n]"
+        if ($a -notmatch '^[nN]') {
+            winget install --id Anaconda.Miniconda3 -e --source winget --accept-package-agreements --accept-source-agreements
+            if (-not (& $condaFinder)) { Fail "Miniconda was not found after installing it. Install it from the Anaconda website, then run 'Setup $Name.bat' in $Target." }
+        } else {
+            Fail "Install Miniconda (from the Anaconda website), then run 'Setup $Name.bat' in $Target."
+        }
+    }
+
+    # ---- set up (always on a new install; on an update only when the packages changed)
+    $setup = Join-Path $Target "Setup $Name.bat"
+    if ($needsSetup) {
+        Say ""
+        Say "Running the setup (Python environment, tests, your folders)..."
+        & $setup
+        if ($LASTEXITCODE -ne 0) { Fail "The setup did not finish; see setup_log.txt in $Target." }
+    }
+    Set-Content -LiteralPath $verFile -Value $sha -Encoding ascii
+    if (Test-Path -LiteralPath $setupPending) { [IO.File]::Delete($setupPending) }
+
     Say ""
-    Say "$Name needs Miniconda (free) for its Python packages, and it is not installed."
-    $a = Read-Host "Install Miniconda now with winget? [Y/n]"
-    if ($a -notmatch '^[nN]') {
-        winget install --id Anaconda.Miniconda3 -e --source winget --accept-package-agreements --accept-source-agreements
-        if (-not (Find-Conda)) { Fail "Miniconda was not found after installing it. Install it from the Anaconda website, then run 'Setup $Name.bat' in $Target." }
-    } else {
-        Fail "Install Miniconda (from the Anaconda website), then run 'Setup $Name.bat' in $Target."
+    Say "$Name $(if ($Update) {'updated'} else {'installed'}) in $Target ($($sha.Substring(0,7)))."
+    if (-not $Update) {
+        Say "To use it, double-click 'Start $Name.bat' in that folder (opening it now)."
+        try { Start-Process explorer.exe -ArgumentList "`"$Target`"" } catch { }
     }
 }
 
-# ---- set up (always on a new install; on an update only when the packages changed)
-$setup = Join-Path $Target "Setup $Name.bat"
-if (-not $Update -or $oldHash -ne $newHash) {
-    Say ""
-    Say "Running the setup (Python environment, tests, your folders)..."
-    & cmd.exe /c "`"$setup`""
-    if ($LASTEXITCODE -ne 0) { Fail "The setup did not finish; see setup_log.txt in $Target." }
+[IO.Directory]::CreateDirectory($Target) | Out-Null
+$lockPath = Join-Path $Target '.dhtracker-install.lock'
+try {
+    $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+} catch [IO.IOException] {
+    Fail "Could not lock $Target for this installation. Close any other DH-Tracker installer and retry. $($_.Exception.Message)"
 }
-
-Say ""
-Say "$Name $(if ($Update) {'updated'} else {'installed'}) in $Target ($($sha.Substring(0,7)))."
-if (-not $Update) {
-    Say "To use it, double-click 'Start $Name.bat' in that folder (opening it now)."
-    try { Start-Process explorer.exe -ArgumentList "`"$Target`"" } catch { }
-}
+try { Install-Version } finally { $lock.Dispose() }
+if ($PSCommandPath) { exit 0 }

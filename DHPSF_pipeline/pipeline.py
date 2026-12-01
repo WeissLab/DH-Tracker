@@ -15,20 +15,30 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, asdict, fields, replace
+from itertools import repeat
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import time
+from zipfile import BadZipFile
+import zlib
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("MPLCONFIGDIR", str(Path(__file__).resolve().parent/'.mplconfig'))
 import numpy as np
-import tifffile
 import networkx as nx
+from contextlib import ExitStack
+from filelock import FileLock
+from result_io import (MEDIAN_DRIFT, OutputBusy, analysis_output_lock, atomic_output, create_run_directory,
+                       file_version, movie_file_stem, replace_output, result_publish_lock, write_json_atomic)
+from acquisition_metadata import MOVIE_TIMING_MODES, recorded_origin, resolve_movie_timing, tiff_stem
+from camera_matching import camera_coverage, resolve_camera
+from tiff_stack import open_stack
 from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter, zoom
 from scipy.optimize import least_squares, linear_sum_assignment
 from scipy.spatial import cKDTree
@@ -59,31 +69,14 @@ DEFAULT_MOVIES = {'cells': MOVIES/'20x_10ms_20um-indent_100ums_cells1_1_crop.tif
 _READERS = {}
 
 
-class _PagedTiff:
-    """Frame access for TIFFs that cannot be memory-mapped (e.g. some OME/Micro-Manager stacks)."""
-
-    def __init__(self, path):
-        self.file = tifffile.TiffFile(path)
-        self.pages = self.file.series[0].pages
-        shape = self.file.series[0].shape
-        self.shape = (int(np.prod(shape[:-2])), *shape[-2:])
-
-    def __len__(self):
-        return self.shape[0]
-
-    def __getitem__(self, index):
-        return self.pages[index].asarray()
-
-
 def stack_reader(path):
     """Cached per-process frame reader: memory map when possible, else page reads."""
-    key = str(path)
-    if key not in _READERS:
-        try:
-            _READERS[key] = tifffile.memmap(key, mode='r')
-        except ValueError:
-            _READERS[key] = _PagedTiff(key)
-    return _READERS[key]
+    path = Path(path)
+    key, version = str(path.absolute()), file_version(path)
+    cached = _READERS.get(key)
+    if cached is None or cached[0] != version:
+        cached = _READERS[key] = version, open_stack(path)
+    return cached[1]
 
 
 def read_frame(path, index):
@@ -98,7 +91,7 @@ QUALITY = ['residualRMS', 'minLobeSNR', 'jointEmitterCount', 'lobeSeparationPixe
            'amplitude1', 'amplitude2', 'sigma1', 'sigma2', 'pairCost', 'recovered',
            'zStatus', 'separationResidual', 'sharedLobe', 'templateScore', 'fieldSeparationOffset',
            'backgroundLevel', 'roiSignal', 'lobeSignal1', 'lobeSignal2',
-           'xPrecisionPx', 'yPrecisionPx', 'anglePrecisionDeg', 'zPrecisionUm']
+           'xPrecisionPx', 'yPrecisionPx', 'anglePrecisionDeg', 'zPrecisionUm', 'residualIsDeviance']
 NCOL = len(COLUMNS)+len(QUALITY)
 C = {name: i for i, name in enumerate(COLUMNS+QUALITY)}
 VERSION = 2
@@ -213,6 +206,36 @@ class Config:
     calibration_min_beads_per_plane: int = 5
     calibration_max_residual_deg: float = 8.
 
+    def __post_init__(self):
+        for key, choices in (('noise_model', ('lsq', 'poisson')), ('fit_solver', ('trf', 'lm')),
+                             ('sep_sd_mode', ('fixed', 'precision')), ('tracker', ('lap', 'kalman', 'nearest'))):
+            if getattr(self, key) not in choices:
+                raise ValueError(f'{key} must be one of {", ".join(choices)}')
+        if str(self.z_zero).lower() not in ('auto', 'middle'):
+            try:
+                angle = float(self.z_zero)
+            except (ValueError, TypeError):
+                angle = np.nan
+            if not np.isfinite(angle):
+                raise ValueError('z_zero must be auto, middle, or a finite angle in degrees')
+        for key in ('pixel_size_um', 'z_step_um', 'axial_scale', 'sensor_size_px', 'z_range_um'):
+            value = getattr(self, key)
+            if key == 'z_range_um' and value is None:
+                continue
+            if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (float, int, np.integer, np.floating))
+                    or not np.isfinite(value) or value <= 0):
+                raise ValueError(f'{key} must be a finite positive number')
+        for key in ('camera_offset_x', 'camera_offset_y'):
+            value = getattr(self, key)
+            if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (float, int, np.integer, np.floating))
+                    or not np.isfinite(value)):
+                raise ValueError(f'{key} must be a finite sensor coordinate')
+
+    @classmethod
+    def from_saved(cls, settings):
+        """Restore supported settings from an archived pipeline version."""
+        return cls(**{f.name: settings[f.name] for f in fields(cls) if f.name in settings})
+
 
 # ----------------------------------------------------------------------------- detection
 
@@ -223,9 +246,12 @@ def dog(image, cfg):
 def pixel_noise(image):
     """Camera noise SD from vertical neighbour differences (robust to sparse beads)."""
     d = np.diff(image[::2, ::2].astype(np.float32), axis=0).ravel()
-    sd = np.std(d)
+    sd = np.std(d) if d.size else 0.
     for _ in range(3):  # clipped RMS: integer counts make a MAD too coarse
-        sd = np.sqrt(np.mean(d[np.abs(d) < 3.5*sd]**2))/.997
+        clipped = d[np.abs(d) < 3.5*sd]
+        if not clipped.size:
+            return 1e-3
+        sd = np.sqrt(np.mean(clipped**2))/.997
     return max(float(sd/np.sqrt(2)), 1e-3)
 
 
@@ -509,27 +535,92 @@ def _levenberg_marquardt(compute, data, p0, lower, upper, max_iter):
 _CAMERAS = {}
 
 
-def camera_patch(cfg, lo, hi):
-    """(offset, variance, gain) for image pixels lo..hi (inclusive, zero-based), or None.
+def _camera_signature(path):
+    stat = os.stat(path)
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
-    The camera file (see camera_calibration.py) holds full-sensor maps in ADU: offset,
-    read-noise variance and gain (ADU per photoelectron, map or scalar). The image is
-    placed on the sensor with cfg.camera_offset_x/y.
-    """
+
+def _camera_maps(path):
+    signature = _camera_signature(path)
+    cached = _CAMERAS.get(path)
+    if cached is None or cached[0] != signature:
+        with np.load(path) as z:
+            cam = {k: np.asarray(z[k], dtype=float) for k in ('offset', 'variance', 'gain')}
+            roi = np.asarray(z['roi'], dtype=float) if 'roi' in z.files else np.zeros(2)
+        shape = cam['offset'].shape
+        if (len(shape) != 2 or not all(shape) or cam['variance'].shape != shape or cam['gain'].shape not in ((), shape)):
+            raise ValueError(f'Incompatible camera map dimensions in {path}')
+        if roi.shape != (2,) or not np.all(np.isfinite(roi) & (roi >= 0) & (roi == np.floor(roi))):
+            raise ValueError(f'Invalid camera ROI in {path}: expected two nonnegative integer pixel coordinates')
+        cam['roi'] = roi.astype(int)
+        if (not all(np.isfinite(cam[k]).all() for k in ('offset', 'variance', 'gain'))
+                or np.any(cam['variance'] < 0) or np.any(cam['gain'] <= 0)):
+            raise ValueError(f'Invalid camera calibration in {path}: require finite offsets, '
+                             'nonnegative variance and positive gain')
+        gain = cam['gain']
+        if gain.ndim and np.all(gain == gain.flat[0]):
+            cam['gain'] = np.asarray(gain.flat[0])
+        cam['reference_offset'] = float(cam['offset'].mean())
+        cam['uniform_response'] = not cam['gain'].ndim and np.all(cam['offset'] == cam['offset'].flat[0])
+        if cam['gain'].ndim:
+            cam['reference_gain'] = float(np.median(gain))
+        _CAMERAS[path] = signature, cam
+    else:
+        cam = cached[1]
+    return cam
+
+
+def _camera_slices(cam, cfg, shape):
+    """Matching image and sensor-map slices for the measured part of an image."""
+    ox = int(round(cfg.camera_offset_x))-int(cam['roi'][0])
+    oy = int(round(cfg.camera_offset_y))-int(cam['roi'][1])
+    h, w = cam['offset'].shape
+    x0, y0 = max(0, -ox), max(0, -oy)
+    x1, y1 = min(shape[1], w-ox), min(shape[0], h-oy)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    return np.s_[y0:y1, x0:x1], np.s_[y0+oy:y1+oy, x0+ox:x1+ox]
+
+
+def _camera_image(image, cfg):
+    """Put image counts on one gain and baseline for detection, fitting, photometry and template scoring."""
+    if image is None or cfg.noise_model != 'poisson' or not cfg.camera_file:
+        return image
+    cam = _camera_maps(cfg.camera_file)
+    if cam['uniform_response']:
+        return image
+    overlap = _camera_slices(cam, cfg, image.shape)
+    if overlap is None:
+        return image
+    target, source = overlap
+    out = np.array(image, dtype=np.result_type(image.dtype, np.float32), copy=True)
+    gain_scale = cam['reference_gain']/cam['gain'][source] if cam['gain'].ndim else 1.
+    out[target] = (image[target]-cam['offset'][source])*gain_scale+cam['reference_offset']
+    return out
+
+
+def _fit_and_seed_images(raw, seed, cfg):
+    image = _camera_image(raw, cfg)
+    return image, image if seed is None else _camera_image(seed, cfg)
+
+
+def camera_patch(cfg, lo, hi, *, equalized=False):
+    """Pixel offset, read variance and gain for a fit window (inclusive bounds), or None outside the map."""
     if not cfg.camera_file:
         return None
-    if cfg.camera_file not in _CAMERAS:
-        with np.load(cfg.camera_file) as z:
-            cam = {k: np.asarray(z[k], dtype=float) for k in ('offset', 'variance', 'gain')}
-            cam['roi'] = np.asarray(z['roi'], dtype=int) if 'roi' in z.files else np.zeros(2, int)
-        _CAMERAS[cfg.camera_file] = cam
-    cam = _CAMERAS[cfg.camera_file]
+    cam = _camera_maps(cfg.camera_file)
     ox = int(round(cfg.camera_offset_x))-int(cam['roi'][0])
     oy = int(round(cfg.camera_offset_y))-int(cam['roi'][1])
     h, w = cam['offset'].shape
     if lo[0]+ox < 0 or lo[1]+oy < 0 or hi[0]+ox >= w or hi[1]+oy >= h:
         return None     # outside the calibrated sensor area: fall back to least squares
     ys, xs = slice(lo[1]+oy, hi[1]+oy+1), slice(lo[0]+ox, hi[0]+ox+1)
+    if equalized:
+        gain = cam['reference_gain'] if cam['gain'].ndim else float(cam['gain'])
+        variance = cam['variance'][ys, xs]
+        if cam['gain'].ndim:
+            variance = variance*(gain/cam['gain'][ys, xs])**2
+        return np.full(variance.size, cam['reference_offset']), np.maximum(variance.ravel(), 1e-6), np.full(variance.size, gain)
     pick = lambda a: (a[ys, xs].ravel() if a.ndim == 2 else np.full((hi[1]-lo[1]+1)*(hi[0]-lo[0]+1), float(a)))
     return pick(cam['offset']), np.maximum(pick(cam['variance']), 1e-6), np.maximum(pick(cam['gain']), 1e-6)
 
@@ -572,6 +663,12 @@ def fit_gaussians(image, lo, hi, seeds, bounds, cfg):
     noise model. Returns (params (k,4) with absolute centres, at_bound flags (k,), residual
     RMS, background plane, covariance of the centres (2k x 2k, px^2)) or None on failure.
     """
+    fit = _fit_gaussians(_camera_image(image, cfg), lo, hi, seeds, bounds, cfg)
+    return fit[:5] if fit is not None else None
+
+
+def _fit_gaussians(image, lo, hi, seeds, bounds, cfg, *, fixed_signal=None):
+    """Fit on the reference gain scale and report whether the RMS uses Poisson deviance."""
     patch = image[lo[1]:hi[1]+1, lo[0]:hi[0]+1].astype(float)
     yy, xx = np.indices(patch.shape)
     origin = (lo+hi)/2
@@ -595,13 +692,16 @@ def fit_gaussians(image, lo, hi, seeds, bounds, cfg):
     large = len(p0) > cfg.lsmr_min_params
     compute = (_SparseModel(x, y, np.asarray(seeds)-origin, bounds, cfg) if large
                else (lambda p: model_jac(p, x, y)))
-    cam = camera_patch(cfg, lo, hi) if cfg.noise_model == 'poisson' else None
-    if cam is not None:
-        # Remove each pixel's own offset deviation so one smooth background plane is a valid
-        # model (Huang et al. 2013); the mean offset stays inside the fitted background.
-        off, var, g = cam
-        data = data-(off-off.mean())
-        cam = (np.full_like(off, off.mean()), var, g)
+    cam = camera_patch(cfg, lo, hi, equalized=True) if cfg.noise_model == 'poisson' else None
+    if cam is not None and fixed_signal is not None:
+        # Seeds and background were estimated with the fixed neighbours removed.
+        # Their photons still contribute shot noise in the observed image.
+        free_model = compute
+        fixed = fixed_signal.ravel()
+        data = data + fixed
+        def compute(p):
+            values, jacobian = free_model(p)
+            return values + fixed, jacobian
     if cfg.fit_solver == 'lm' and cam is None:
         fit = _levenberg_marquardt(compute, data, p0, np.asarray(lower), np.asarray(upper), cfg.max_nfev)
         fit.jac = compute(fit.x)[1]
@@ -630,8 +730,11 @@ def fit_gaussians(image, lo, hi, seeds, bounds, cfg):
     params[:, 1:3] += origin
     background = np.r_[fit.x[-3:], origin]   # b0, bx, by, origin_x, origin_y (zero-based px)
     model = None if cam is not None else data+fit.fun     # least squares: residual = model - data
+    if model is not None and fixed_signal is not None:
+        # The empirical shot-noise variance depends on total fitted brightness.
+        model += fixed_signal.ravel()
     return params, at_bound, float(np.sqrt(np.mean(fit.fun**2))), background, \
-        _centre_covariance(fit.jac, fit.fun, len(p0), len(params), cam is not None, model)
+        _centre_covariance(fit.jac, fit.fun, len(p0), len(params), cam is not None, model), cam is not None
 
 
 def _centre_covariance(J, residual, n_params, n_gauss, likelihood, model=None):
@@ -837,12 +940,15 @@ def _local_split_fit(image, work, lo, hi, params, k, halves, cfg):
     ys, xs = slice(blo[1], bhi[1]+1), slice(blo[0], bhi[0]+1)
     yy, xx = np.mgrid[ys, xs].astype(float)
     data = image[ys, xs].astype(float)
-    for j in np.setdiff1d(np.arange(len(params)), np.r_[free, k]):
+    neighbours = np.setdiff1d(np.arange(len(params)), np.r_[free, k])
+    for j in neighbours:
         a, px, py, s = params[j]
         data = data-a*np.exp(-((xx-px)**2+(yy-py)**2)/(2*s*s))
     work[ys, xs] = data
     try:
-        fit = fit_gaussians(work, blo, bhi, pts, np.full(len(pts), cfg.center_bound), cfg)
+        fixed_signal = image[ys, xs]-data if len(neighbours) else None
+        fit = _fit_gaussians(work, blo, bhi, pts, np.full(len(pts), cfg.center_bound), cfg,
+                             fixed_signal=fixed_signal)
     finally:
         work[ys, xs] = image[ys, xs]
     return None if fit is None else (free, fit)
@@ -879,7 +985,7 @@ def split_wide_lobes(image, lo, hi, params, usable, background, noise, pairs, sh
             local = _local_split_fit(image, work, lo, hi, params, k, halves, cfg)
             if local is None:
                 continue
-            free, (pf, at_bound_f, _, _, cov_f) = local
+            free, (pf, at_bound_f, _, _, cov_f, _) = local
             # new Gaussians: all but k in their order (the free ones refitted), then the two halves
             keep = np.delete(np.arange(len(params)), k)
             p2 = np.vstack((params[keep], pf[len(free):]))
@@ -954,14 +1060,15 @@ def shared_lobe_pairs(params, usable, pairs, cfg, model, noise=None):
     return out
 
 
-def make_row(p1, p2, frame, rms, snr, joint, cost, residual, recovered, precision=(np.nan, np.nan, np.nan)):
+def make_row(p1, p2, frame, rms, snr, joint, cost, residual, recovered, precision=(np.nan, np.nan, np.nan),
+             residual_is_deviance=np.nan):
     xy, angle, sep, swap = pair_geometry(p1, p2)
     q1, q2 = (p2, p1) if swap else (p1, p2)
     a, b = xy+1  # MATLAB pixels are one-based
     row = np.full(NCOL, np.nan)
     row[:10] = [a[0], b[0], (a[0]+b[0])/2, a[1], b[1], (a[1]+b[1])/2, angle, np.nan, frame, 0]
     row[10:] = [rms, snr, joint, sep, q1[0], q2[0], q1[3], q2[3], cost, recovered, 1, residual, 0, np.nan, np.nan,
-                np.nan, np.nan, np.nan, np.nan, *precision, np.nan]
+                np.nan, np.nan, np.nan, np.nan, *precision, np.nan, residual_is_deviance]
     return row
 
 
@@ -991,9 +1098,9 @@ def localize_image(image, cfg, model, frame=0, seed=None):
     `seed`: optional smoothed image (see seed_image) used only to find candidate lobes;
     fitting, acceptance and signals always use `image`.
     """
-    image = np.asarray(image, dtype=np.float32)
+    image, detection = _fit_and_seed_images(np.asarray(image, dtype=np.float32), seed, cfg)
     noise = pixel_noise(image)
-    xy, values, strong = find_peaks(image if seed is None else seed, cfg)
+    xy, values, strong = find_peaks(detection, cfg)
     stats = dict(frame=frame, peaks=len(xy), pixel_noise=noise, strong_threshold=float(strong))
     keep = seed_mask(xy, values, strong, cfg, model)
     xy, values = xy[keep], values[keep]
@@ -1005,11 +1112,11 @@ def localize_image(image, cfg, model, frame=0, seed=None):
         if len(seeds) > 2*cfg.max_group_gaussians:
             stats['crowded_windows'] = stats.get('crowded_windows', 0)+1
             continue
-        fit = fit_gaussians(image, lo, hi, seeds, np.full(len(seeds), cfg.center_bound), cfg)
+        fit = _fit_gaussians(image, lo, hi, seeds, np.full(len(seeds), cfg.center_bound), cfg)
         if fit is None:
             stats['failed_windows'] = stats.get('failed_windows', 0)+1
             continue
-        params, at_bound, rms, background, cov = fit
+        params, at_bound, rms, background, cov, deviance = fit
         inside =((params[:, 1] >= 0) & (params[:, 1] <= image.shape[1]-1) &
                   (params[:, 2] >= 0) & (params[:, 2] <= image.shape[0]-1))
         usable = ~at_bound & inside & (params[:, 0] >= lobe_threshold(cfg)*noise)
@@ -1025,11 +1132,11 @@ def localize_image(image, cfg, model, frame=0, seed=None):
         joint = len(pairs)+len(shared)
         for a, b, cost, residual in pairs:
             row = make_row(params[a], params[b], frame, rms, min(params[a, 0], params[b, 0])/noise,
-                           joint, cost, residual, 0, pair_precision(params, cov, a, b))
+                           joint, cost, residual, 0, pair_precision(params, cov, a, b), deviance)
             rows.append(add_signals(row, image, background, cfg))
         for u, v, cost, residual in shared:
             row = make_row(params[u], params[v], frame, rms, params[u, 0]/noise, joint, cost, residual, 0,
-                           pair_precision(params, cov, u, v))
+                           pair_precision(params, cov, u, v), deviance)
             row[C['sharedLobe']] = 1
             rows.append(add_signals(row, image, background, cfg, shared_xy=params[v, 1:3]))
         stats['shared_lobe_pairs'] = stats.get('shared_lobe_pairs', 0)+len(shared)
@@ -1131,14 +1238,21 @@ FRAME_FIELDS = ['seed_sigma_frames', 'dog_small','dog_large', 'peak_window', 'th
 def cache_stamp(path, cfg, model):
     """Identity of a per-frame cache: input file, per-frame fitting settings, calibration."""
     settings = asdict(cfg)
-    return {'path': str(path.resolve()), 'size': path.stat().st_size, 'mtime_ns': path.stat().st_mtime_ns,
-            'frame_config': {k: settings[k] for k in FRAME_FIELDS}, 'version': VERSION, 'columns': QUALITY,
+    frame_config = {k: settings[k] for k in FRAME_FIELDS}
+    if cfg.noise_model == 'poisson' and cfg.camera_file:
+        frame_config['camera_signature'] = list(_camera_signature(cfg.camera_file))
+        frame_config['camera_processing_revision'] = 2
+    if model is not None and cfg.split_max_tries > 0:
+        frame_config['split_fit_revision'] = 1  # full photon counts for both fit covariance models
+    size, mtime, file_id = file_version(path)
+    return {'path': str(path.resolve()), 'size': size, 'mtime_ns': mtime, 'file_id': file_id,
+            'frame_config': frame_config, 'version': VERSION, 'columns': QUALITY,
             'fit_revision': FIT_REVISION,
             'model': model.fingerprint() if model is not None else None}
 
 
 def cached_frame_count(path, output, cfg, model, planes=None):
-    """How many of the wanted frames already have a valid per-frame fit in localize_stack's cache."""
+    """Estimate completed work for the progress bar. localize_stack checks each archive on use."""
     manifest = Path(output)/'fit_manifest.json'
     try:
         if not manifest.exists() or json.loads(manifest.read_text()) != cache_stamp(path, cfg, model):
@@ -1153,35 +1267,63 @@ def cached_frame_count(path, output, cfg, model, planes=None):
 def localize_stack(path, output, cfg, workers, model, tag, progress=None, planes=None):
     """Fit every frame (or only `planes`, zero-based indices) of a stack, with a per-frame cache."""
     output.mkdir(parents=True, exist_ok=True)
+    # The calibration cache is shared by runs. Keep its generation fixed until our rows are in memory.
+    with FileLock(str(output/'fit_manifest.lock')):
+        return _localize_cached_stack(path, output, cfg, workers, model, tag, progress, planes)
+
+
+def _read_frame_fit(path, frame):
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            rows = z['rows']
+            stats = json.loads(str(z['stats']))
+        if (rows.ndim == 2 and rows.shape[1] == NCOL and np.issubdtype(rows.dtype, np.number)
+                and isinstance(stats, dict) and stats.get('frame') == frame and stats.get('accepted') == len(rows)
+                and np.isfinite(stats['pixel_noise'])
+                and np.all(rows[:, C['frame_number']] == frame)):
+            return rows, stats
+    except (FileNotFoundError, EOFError, BadZipFile, zlib.error, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _localize_cached_stack(path, output, cfg, workers, model, tag, progress, planes):
     stamp = cache_stamp(path, cfg, model)
     manifest = output/'fit_manifest.json'
-    if manifest.exists() and json.loads(manifest.read_text()) != stamp:
-        # Per-frame fits are derived data: rebuild them when the input, fitting settings or
-        # calibration changed, instead of silently mixing old and new fits.
-        stale = list(output.glob('frame_*.npz'))
-        print(f'{tag}: input/settings/calibration changed; refitting {len(stale)} cached frames', flush=True)
-        for f in stale:
-            f.unlink()
-    manifest.write_text(json.dumps(stamp, indent=2))
+    try:
+        saved_stamp = json.loads(manifest.read_text(encoding='utf-8'))
+    except (FileNotFoundError, ValueError):
+        saved_stamp = None
+    if saved_stamp != stamp:
+        stale = [f for f in output.glob('frame_*.npz') if f.stem[6:].isdigit()]
+        if stale:
+            print(f'{tag}: invalid or changed cache manifest; refitting {len(stale)} cached frames', flush=True)
+            for f in stale:
+                f.unlink()
+        write_json_atomic(manifest, stamp)
     count = frame_count(path)
     wanted = list(range(count)) if planes is None else [i for i in planes if 0 <= i < count]
-    missing = [i for i in wanted if not (output/f'frame_{i+1:04d}.npz').exists()]
+    if not wanted:
+        raise ValueError(f'{tag}: no requested frames in a stack of {count} frames')
+    fits = {i: _read_frame_fit(output/f'frame_{i+1:04d}.npz', i+1) for i in wanted}
+    missing = [i for i, fit in fits.items() if fit is None]
     start = time.time()
     with ProcessPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(fit_frame, (str(path), i, cfg, model)) for i in missing]
         for done, future in enumerate(as_completed(futures), 1):
             rows, stats = future.result()
-            np.savez_compressed(output/f"frame_{stats['frame']:04d}.npz", rows=rows, stats=json.dumps(stats))
+            frame = stats['frame']
+            with atomic_output(output/f'frame_{frame:04d}.npz') as handle:
+                np.savez_compressed(handle, rows=rows, stats=json.dumps(stats))
+            fits[frame-1] = rows, stats
             print(f"{tag}: frame {stats['frame']}/{count}: {len(rows)} pairs; {time.time()-start:.0f}s", flush=True)
             if progress is not None and (done % 4 == 0 or done == len(missing)):
                 PROGRESS.update(tag, progress[0]+progress[1]*done/len(missing),
                                 f'fitting frames: {len(wanted)-len(missing)+done}/{len(wanted)}')
-    arrays, diagnostics = [], []
-    for i in wanted:
-        with np.load(output/f'frame_{i+1:04d}.npz') as z:
-            arrays.append(z['rows'])
-            diagnostics.append(json.loads(str(z['stats'])))
-    return np.concatenate(arrays), diagnostics
+    if cache_stamp(path, cfg, model) != stamp:
+        write_json_atomic(manifest, {'invalidated': 'image or camera map changed during frame fitting'})
+        raise ValueError(f'{tag}: the image or camera map changed during frame fitting; rerun using the current files')
+    return np.concatenate([fits[i][0] for i in wanted]), [fits[i][1] for i in wanted]
 
 
 # ----------------------------------------------------------------------------- tracking
@@ -1223,24 +1365,34 @@ def _link_cost(rows, a, b, gate, cfg, z=None, z_sd=None, dt=None):
     return cost
 
 
-def track_depths(rows, model):
+def track_depths(rows, model, export_scale=None):
     """z and its error bar per row for z-aware linking (NaN where unknown)."""
-    if model is None or not len(rows):
+    if not len(rows) or (model is None and export_scale is None):
         return None, None
-    sep = rows[:, C['lobeSeparationPixels']]-model.field_separation(rows[:, 2], rows[:, 5])
-    z = model.angle_to_z(rows[:, 6], sep)[0]
-    sd = rows[:, C['anglePrecisionDeg']]/np.maximum(np.abs(model.slope(z)), 1e-6)
-    sd = np.where(np.isfinite(sd), sd, np.nanmedian(sd) if np.isfinite(sd).any() else 1.)
+    if model is not None:
+        sep = rows[:, C['lobeSeparationPixels']]-model.field_separation(rows[:, 2], rows[:, 5])
+        z = model.angle_to_z(rows[:, 6], sep)[0]
+        sd = rows[:, C['anglePrecisionDeg']]/np.maximum(np.abs(model.slope(z)), 1e-6)
+    else:
+        # Stored z and its measurement SD already include the movie field correction. The
+        # tracker's physical thresholds are in calibration units, before export scaling.
+        if not np.isfinite(export_scale) or export_scale <= 0:
+            raise ValueError('Export axial scale must be finite and positive')
+        z, sd = rows[:, C['zMicrons']]/export_scale, rows[:, C['zPrecisionUm']]/export_scale
+    valid = np.isfinite(sd)
+    sd = np.where(valid, sd, np.median(sd[valid]) if valid.any() else 1.)
     return z, sd
 
 
-def track(rows, cfg, link_distance=None, gap_distance=None, max_frame_gap=None, method=None, model=None):
+def track(rows, cfg, link_distance=None, gap_distance=None, max_frame_gap=None, method=None, model=None,
+          *, exported_depths=False):
     """Assign track_number (column 9) with the configured tracker; no split/merge.
 
     'lap': two-stage LAP (adjacent frames, then global gap closing). Cost is squared XY
     distance plus a small rotation penalty; the non-link alternative is the squared
     gate, so every gated link is preferred to a birth/death pair. With a calibration
-    `model`, links that would jump in z beyond the measurement noise are forbidden.
+    `model` or an exported table with calibrated depths, links that would jump in z
+    beyond the measurement noise are forbidden.
     'kalman': frame-by-frame LAP against constant-velocity Kalman predictions; tracks
     coast through up to max_frame_gap-1 missed frames. 'nearest': greedy nearest neighbour.
     """
@@ -1264,7 +1416,7 @@ def track(rows, cfg, link_distance=None, gap_distance=None, max_frame_gap=None, 
             i = parent[i]
         return i
     frames = rows[:, 8].astype(int)
-    z, z_sd = track_depths(rows, model)
+    z, z_sd = track_depths(rows, model, cfg.axial_scale if exported_depths else None)
     by_frame = {f: np.flatnonzero(frames == f) for f in np.unique(frames)}
     for frame in range(int(frames.min()), int(frames.max())):
         a, b = by_frame.get(frame, []), by_frame.get(frame+1, [])
@@ -1443,9 +1595,9 @@ def recovery_requests(rows, cfg, nframes):
 def recover_frame(task):
     """Refit predicted beads in one frame with the prediction as prior. Returns new rows."""
     path, index, cfg, model, requests, existing = task
-    image = read_frame(path, index)
+    image, detection = _fit_and_seed_images(read_frame(path, index), None, cfg)
     noise = pixel_noise(image)
-    xy, values, strong = find_peaks(image, cfg)
+    xy, values, strong = find_peaks(detection, cfg)
     xy = xy[values >= cfg.weak_fraction*strong*1.5]  # nuisance seeds only; the prediction supplies the bead
     existing_lobes = np.vstack((existing[:, [0, 3]], existing[:, [1, 4]]))-1 if len(existing) else np.empty((0, 2))
     existing_mid = existing[:, [2, 5]]-1 if len(existing) else np.empty((0, 2))
@@ -1472,10 +1624,10 @@ def recover_frame(task):
         if len(seeds) > 2*cfg.max_group_gaussians or shared.all():
             continue
         bounds = np.r_[[cfg.recover_center_bound]*2, [cfg.center_bound]*(len(seeds)-2)]
-        fit = fit_gaussians(image, lo, hi, seeds, bounds, cfg)
+        fit = _fit_gaussians(image, lo, hi, seeds, bounds, cfg)
         if fit is None:
             continue
-        params, at_bound, rms, background, cov = fit
+        params, at_bound, rms, background, cov, deviance = fit
         p1, p2 = params[0].copy(), params[1].copy()
         own = [p for p, s in zip((p1, p2), shared) if not s]
         floor = max(cfg.recover_min_snr*noise, cfg.recover_amplitude_fraction*reference)
@@ -1496,7 +1648,7 @@ def recover_frame(task):
         if len(existing_mid) and np.min(np.linalg.norm(existing_mid-mid, axis=1)) < 4:
             continue
         row = make_row(p1, p2, index+1, rms, min(p[0] for p in own)/noise, 1, cost, residual, 1,
-                       pair_precision(params, cov, 0, 1))
+                       pair_precision(params, cov, 0, 1), deviance)
         row[9] = track_id
         row[C['sharedLobe']] = float(shared.any())
         shared_xy = (p2 if shared[1] else p1)[1:3] if shared.any() else None
@@ -2006,11 +2158,17 @@ class CalibrationModel:
         return value if np.ndim(x) else float(value[0])
 
     def fingerprint(self):
-        # In stack coordinates (z_stack = -z_lab, see to_lab_z): identical to the fingerprint of the
-        # same calibration before z was reported as lab z, so per-frame caches (which hold no z) stay valid.
-        return [float(-self.dense_z[-1]), float(-self.dense_z[0]), float(np.sum(self.dense_a[::-1])),
-                float(np.sum(self.dense_sep[::-1])), -self.z_limits[1], -self.z_limits[0]] + \
-               ([] if self.field_coef is None else self.field_coef.round(6).tolist())
+        # Changing the sign convention for z reverses the curves together and leaves lobe pairing invariant.
+        def curve_key(limits, z, angle, sep):
+            values = np.concatenate((limits, z, angle, sep)).astype('<f8')
+            values[values == 0] = 0.0  # reflected zero must hash the same as positive zero
+            return hashlib.sha256(values.tobytes()).hexdigest()
+        z, angle, sep = self.dense_z, self.dense_a, self.dense_sep
+        forward = curve_key(self.z_limits, z, angle, sep)
+        reverse = curve_key(-np.asarray(self.z_limits[::-1]), -z[::-1], angle[::-1], sep[::-1])
+        field = None if self.field_coef is None else dict(coefficients=self.field_coef.tolist(),
+                    offset=list(map(float, self.field_offset_px)), sensor=float(self.sensor))
+        return dict(curve_sha256=min(forward, reverse), field=field)
 
     def roots(self, angle):
         a, z = self.dense_a, self.dense_z
@@ -2373,9 +2531,16 @@ def _span(coef, path, offset, sensor):
 
 
 def image_offset(path, sensor):
-    """Default sensor offset (x, y) of an image: assumed centred on the sensor (0 for full frames)."""
+    """Use the recorded sensor ROI when it matches this image, otherwise assume a centred crop."""
+    return image_origin(path, sensor)[0]
+
+
+def image_origin(path, sensor):
     height, width = stack_reader(path).shape[-2:]
-    return ((sensor-width)/2., (sensor-height)/2.)
+    roi = recorded_origin(path, (height, width))
+    if roi is not None:
+        return roi, 'recorded sensor ROI'
+    return ((sensor-width)/2., (sensor-height)/2.), 'assumed centred sensor crop'
 
 
 def _lateral_design(z, x, y, offset=(0., 0.), sensor=2048):
@@ -2464,7 +2629,7 @@ def lateral_correction(rows, coef, offset=(0., 0.), sensor=2048):
 TEMPLATE_HALF = 20
 
 
-def build_templates(cal, path, isolation=45.):
+def build_templates(cal, path, isolation=45., cfg=None):
     """Per-plane median PSF of isolated selected calibration beads, centred on the midpoint."""
     from scipy.ndimage import shift as subpixel_shift
     stack = stack_reader(path)
@@ -2477,6 +2642,8 @@ def build_templates(cal, path, isolation=45.):
         everyone = tracks[tracks[:, 8] == plane]
         tree = cKDTree(everyone[:, [2, 5]])
         image = np.asarray(stack[plane-1], dtype=np.float32)
+        if cfg is not None:
+            image = _camera_image(image, cfg)
         crops = []
         for r in selected[selected[:, 8] == plane]:
             if len(tree.query_ball_point(r[[2, 5]], isolation)) > 1:
@@ -2488,7 +2655,9 @@ def build_templates(cal, path, isolation=45.):
             crop = image[iy-h-2:iy+h+3, ix-h-2:ix+h+3].astype(float)
             crop = subpixel_shift(crop, (iy-cy, ix-cx), order=1)[2:-2, 2:-2]
             crop -= np.median(np.r_[crop[0], crop[-1], crop[:, 0], crop[:, -1]])
-            crops.append(crop/crop.sum())
+            total = crop.sum()
+            if np.isfinite(total) and total > 0:
+                crops.append(crop/total)
         if len(crops) >= 3:
             templates[plane-1] = np.median(crops, axis=0)
             counts[plane-1] = len(crops)
@@ -2501,38 +2670,53 @@ def template_scores(image, rows, templates, z_grid):
     Rows without a valid z are scored against every plane (best score kept). Pixels
     outside the image are ignored. Neighbouring beads inside the patch lower the score.
     """
-    from scipy.ndimage import shift as subpixel_shift
+    from scipy.ndimage import map_coordinates
     h = TEMPLATE_HALF
-    valid_planes = np.flatnonzero(np.isfinite(templates[:, 0, 0]))
+    valid_planes = np.flatnonzero(np.isfinite(templates).all(axis=(1, 2)) & np.isfinite(z_grid))
     t = templates[valid_planes]
     scores = np.full(len(rows), np.nan)
-    padded = np.pad(np.asarray(image, dtype=np.float32), h+3, constant_values=np.nan)
+    if not len(valid_planes) or not len(rows):
+        return scores
+    image = np.asarray(image, dtype=np.float32)
+    valid = np.isfinite(image)
+    coverage = None
+    if not valid.all():
+        coverage = valid.astype(np.float32)
+        image = np.where(valid, image, 0.)
+    offsets = np.indices((2*h+1, 2*h+1), dtype=float)-h
     for i, r in enumerate(rows):
-        cx, cy = r[2]-1+h+3, r[5]-1+h+3
-        ix, iy = int(round(cx)), int(round(cy))
-        crop = padded[iy-h-2:iy+h+3, ix-h-2:ix+h+3].astype(float)
+        if not np.isfinite(r[[2, 5]]).all():
+            continue
+        coords = offsets + (r[[5, 2]]-1)[:, None, None]  # one-based XY to zero-based row, column
+        crop = map_coordinates(image, coords, order=1, output=float, mode='constant', cval=np.nan, prefilter=False)
         mask = np.isfinite(crop)
-        crop = subpixel_shift(np.where(mask, crop, np.nanmedian(crop)), (iy-cy, ix-cx), order=1)[2:-2, 2:-2]
-        mask = mask[2:-2, 2:-2]
+        if coverage is not None:
+            support = map_coordinates(coverage, coords, order=1, output=float, mode='constant', cval=0., prefilter=False)
+            mask &= support >= 1.-1e-12
+        if mask.sum() < 2:
+            continue
         if np.isfinite(r[7]):
             plane = np.argmin(np.abs(z_grid[valid_planes]-r[7]))
             choices = t[max(plane-1, 0):plane+2]
         else:
             choices = t
         c = crop[mask]-crop[mask].mean()
-        best = -1.
+        best = -np.inf
         for tpl in choices:
             v = tpl[mask]-tpl[mask].mean()
             denominator = np.sqrt((c*c).sum()*(v*v).sum())
             if denominator > 0:
                 best = max(best, float((c*v).sum()/denominator))
-        scores[i] = best
+        if np.isfinite(best):
+            scores[i] = best
     return scores
 
 
-def score_frame(task):
+def score_frame(task, cfg=None):
     path, index, rows, templates, z_grid = task
     image = read_frame(path, index)
+    if cfg is not None:
+        image = _camera_image(image, cfg)
     return index+1, template_scores(image, rows, templates, z_grid)
 
 
@@ -2545,7 +2729,7 @@ def angle_to_z(angles, cal, seps=None):
 # ----------------------------------------------------------------------------- outputs
 
 def save_payload(path, rows, rejected, cal, cfg, diagnostics, history, drift, reasons,
-                 calibration_path=CALIBRATION, movie_offset=(0., 0.), movie_path=None, dz_raw=None):
+                 calibration_path=CALIBRATION, movie_offset=(0., 0.), movie_path=None, dz_raw=None, camera_calibration=None):
     metadata = dict(configuration=asdict(cfg), columns=COLUMNS, quality_columns=QUALITY, version=VERSION,
         calibration_source=str(calibration_path), movie_source=str(movie_path) if movie_path else None,
         pixel_size_um=cfg.pixel_size_um, sensor_offset_px=list(map(float, movie_offset)),
@@ -2555,16 +2739,17 @@ def save_payload(path, rows, rejected, cal, cfg, diagnostics, history, drift, re
         xy_units='one-based image pixels; +x right, +y down',
         angle_convention='atan2(y2-y1,x2-x1), degrees modulo 180',
         z_origin=str(cal.get('z_zero', 'middle plane of the calibration stack')),
-        z_convention=Z_CONVENTION, z_direction=Z_CONVENTION_TEXT,
+        z_convention=Z_CONVENTION, z_direction=Z_CONVENTION_TEXT, drift_reference=MEDIAN_DRIFT,
         tracking='XY+rotation two-stage LAP: adjacent frames then global segment gap closing; no split/merge',
         recovery='track-guided refit of missed frames (recovered=1); each frame fitted independently, no averaging',
         transient_rejection=f'tracks shorter than {cfg.min_track_length} frames moved to *_rejected.csv',
         z_status={'0': 'valid unique inverse', '1': 'outside supported calibration',
                   '2': 'ambiguous inverse', '3': 'ambiguous angle resolved by lobe separation'},
         minLobeSNR='minimum fitted lobe amplitude / camera pixel noise SD of that frame',
+        residualRMS='RMS of the joint fit window before any local split refits; residualIsDeviance=1 for dimensionless Poisson deviance residuals, 0 for least-squares counts (ADU)',
         sharedLobe='1 when one lobe coincides with a lobe of a neighbouring bead (three-spot overlap)',
-        templateScore='zero-normalized cross-correlation of the 41x41 patch with the calibration PSF at that z (1 = identical)',
-        stabilization='x/y/zStabilized = xMean/yMean/zMicrons minus the median whole-field shake of that frame '
+        templateScore='zero-normalized cross-correlation of the 41x41 patch with the calibration PSF at that z (1 = identical; NaN when unavailable)',
+        stabilization='x/y/zStabilized = xCorrected/yCorrected/zMicrons minus the median whole-field shake of that frame '
                       '(see *_drift.csv; the z drift is smoothed over time, sigma = drift_z_smooth_frames); raw columns are unchanged',
         recovery_history=history, diagnostics=diagnostics)
     # True depth: all processing uses calibration (stage) units; exported z, its precision, z drift
@@ -2574,6 +2759,8 @@ def save_payload(path, rows, rejected, cal, cfg, diagnostics, history, drift, re
     metadata['z_units'] = ('µm of stage displacement (calibration units)' if f == 1 else
                            f'true depth in the sample: stage µm x axial_scale {f:g} (refractive-index focal-shift correction)')
     metadata['axial_scale'] = f
+    if camera_calibration:
+        metadata['camera_calibration'] = camera_calibration
     def corrected(r):
         return np.column_stack(lateral_correction(r, cal['lateral_coef'], movie_offset, cfg.sensor_size_px)).reshape(-1, 2)
     def stabilized(r):
@@ -2597,14 +2784,18 @@ def save_payload(path, rows, rejected, cal, cfg, diagnostics, history, drift, re
         field_coordinates=f'u=(x+offset_x-{(cfg.sensor_size_px+1)/2})/{cfg.sensor_size_px/2}, likewise v (one-based image px; offset places the image on the sensor)',
         coefficients_dx=np.asarray(cal['lateral_coef'])[0].tolist(), coefficients_dy=np.asarray(cal['lateral_coef'])[1].tolist(),
         residual_sd_px=np.asarray(cal['lateral_residual_sd_px']).tolist())
-    savemat(path, dict(localizationMatrix=scaled(rows)[:, :10], columnNames=np.asarray(COLUMNS, dtype=object),
-                       fitQualityMatrix=scaled(rows)[:, 10:], qualityNames=np.asarray(QUALITY, dtype=object),
-                       zStatus=rows[:, C['zStatus']][:, None], correctedMatrix=corrected(rows),
-                       stabilizedMatrix=stabilized(rows),
-                       driftMatrix=np.column_stack((np.arange(1, len(drift)+1), drift_out)),
-                       calibrationMatrix=np.column_stack((f*cal['z'], cal['angles'], cal['support'], cal['scatter'], cal['separations'])),
-                       interpolatedCalibration=np.column_stack((f*cal['dense_z'], cal['dense_a'], cal['dense_sep'])),
-                       metadataJSON=json.dumps(metadata)), do_compression=True)
+    exported_rows = scaled(rows)
+    payload = dict(
+        localizationMatrix=exported_rows[:, :10], columnNames=np.asarray(COLUMNS, dtype=object),
+        fitQualityMatrix=exported_rows[:, 10:], qualityNames=np.asarray(QUALITY, dtype=object),
+        zStatus=rows[:, C['zStatus']][:, None], correctedMatrix=corrected(rows),
+        stabilizedMatrix=stabilized(rows),
+        driftMatrix=np.column_stack((np.arange(1, len(drift)+1), drift_out)),
+        calibrationMatrix=np.column_stack((f*cal['z'], cal['angles'], cal['support'], cal['scatter'], cal['separations'])),
+        interpolatedCalibration=np.column_stack((f*cal['dense_z'], cal['dense_a'], cal['dense_sep'])),
+        metadataJSON=json.dumps(metadata))
+    with atomic_output(path) as handle:
+        savemat(handle.file, payload, do_compression=True)
     header = COLUMNS+QUALITY+['trackLength', 'xCorrected', 'yCorrected', 'xStabilized', 'yStabilized', 'zStabilized']
     for r, suffix, tail in ((rows, '_localizations.csv', []), (rejected, '_rejected.csv', ['rejectReason'])):
         lengths = dict(zip(*np.unique(r[:, 9], return_counts=True))) if len(r) else {}
@@ -2612,13 +2803,13 @@ def save_payload(path, rows, rejected, cal, cfg, diagnostics, history, drift, re
         table = np.hstack((scaled(r), extra, corrected(r), stabilized(r))).reshape(-1, NCOL+6)
         if tail:
             table = np.hstack((table, np.asarray(reasons).reshape(-1, 1)))
-        np.savetxt(path.with_name(path.name.replace('_payload.mat', suffix)), table, delimiter=',',
-                   header=','.join(header+tail), comments='', fmt='%.6g')
+        with atomic_output(path.with_name(path.name.removesuffix('_payload.mat')+suffix)) as handle:
+            np.savetxt(handle, table, delimiter=',', header=','.join(header+tail), comments='', fmt='%.6g')
     cols, head = [np.arange(1, len(drift)+1), drift_out], 'frame_number,dx,dy,dz'
     if dz_raw is not None:
         cols.append(dz_raw); head += ',dzRaw'   # dz is the time-smoothed z drift; dzRaw the per-frame one
-    np.savetxt(path.with_name(path.name.replace('_payload.mat', '_drift.csv')),
-               np.column_stack(cols), delimiter=',', header=head, comments='', fmt='%.6g')
+    with atomic_output(path.with_name(path.name.removesuffix('_payload.mat')+'_drift.csv')) as handle:
+        np.savetxt(handle, np.column_stack(cols), delimiter=',', header=head, comments='', fmt='%.6g')
 
 
 def plots(out, cal, movies):
@@ -2645,6 +2836,8 @@ def plots(out, cal, movies):
     ax[2].plot(cal['z'], cal['support'])
     ax[2].set(xlabel='Z (µm)', ylabel='Beads supporting plane', title='Calibration support after rejection')
     fig.tight_layout(); fig.savefig(out/'calibration.png', dpi=160); plt.close(fig)
+    if not movies:
+        return
     fig, axes = plt.subplots(len(movies), 2, figsize=(12, 5*len(movies)), squeeze=False)
     for axrow, (name, path, rows) in zip(axes, movies):
         middle = frame_count(path)//2
@@ -2674,7 +2867,7 @@ def field_plots(out, field_maps):
         yy, xx = np.mgrid[1:h+1:16, 1:w+1:16]
         grid = model.field_separation(xx.ravel(), yy.ravel()).reshape(xx.shape)
         im = ax.imshow(grid, extent=(1, w, h, 1), cmap='RdBu_r', vmin=-4, vmax=4)
-        first = rows[rows[:, 8] == rows[:, 8].min()]
+        first = rows[rows[:, 8] == rows[:, 8].min()] if len(rows) else rows
         raw = first[:, C['separationResidual']]+first[:, C['fieldSeparationOffset']]
         ax.scatter(first[:, 2], first[:, 5], c=raw, cmap='RdBu_r', vmin=-4, vmax=4, s=14, edgecolors='k', linewidths=.3)
         ax.set(title=f'{name}: lobe separation vs calibration (px)\nmap = fitted offset, dots = beads in first frame',
@@ -2720,6 +2913,31 @@ class Progress:
 PROGRESS = Progress()
 
 
+def positive_interval_ms(value):
+    interval = float(value)
+    if not (np.isfinite(interval) and interval > 0):
+        raise argparse.ArgumentTypeError('frame interval must be finite and greater than zero (ms)')
+    return interval
+
+
+def positive_scale(value):
+    scale = float(value)
+    if not (np.isfinite(scale) and scale > 0):
+        raise argparse.ArgumentTypeError('scale must be finite and greater than zero')
+    return scale
+
+
+def calibration_plane_range(spec, nplanes):
+    """Return the zero-based planes selected by a one-based inclusive CLI range."""
+    try:
+        first, last = map(int, spec.split(':'))
+    except ValueError:
+        raise ValueError('--calibration-planes needs a one-based inclusive range A:B') from None
+    if not 1 <= first <= last <= nplanes:
+        raise ValueError(f'--calibration-planes must satisfy 1 <= A <= B <= {nplanes} for this scan')
+    return range(first-1, last)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--status-file', type=Path, help='write JSON progress here (for front ends)')
@@ -2727,7 +2945,7 @@ def main(argv=None):
                         help='folder for the calibration fit cache, shared between runs using the same calibration '
                              '(default: the output folder)')
     parser.add_argument('--camera', type=Path,
-                        help='camera.npz from camera_calibration.py: fit the movies by sCMOS maximum likelihood')
+                        help='sCMOS fitter map for the movies, or a folder of maps to match by exposure and camera settings')
     parser.add_argument('--calibration-planes', metavar='A:B',
                         help='use only calibration planes A..B (1-based, inclusive); others are not fitted')
     parser.add_argument('--movie-config', help='JSON (file or inline) overriding Config for the MOVIES only, '
@@ -2752,26 +2970,46 @@ def main(argv=None):
                                          "stack's middle plane is closer to), 'middle' (middle plane), or a lobe angle in degrees")
     parser.add_argument('--z-range', type=float, help='report z only within +- this many µm of z = 0 (calibration units)')
     parser.add_argument('--no-motion', action='store_true', help='skip the motion analysis of the tracks (track_analysis.py)')
-    parser.add_argument('--frame-interval', type=float,
-                        help='ms between movie frames: motion results in µm²/s and µm/s instead of per frame')
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument('--frame-interval', type=positive_interval_ms,
+                        help='shared interval in ms between movie frames: motion results in µm²/s and µm/s')
+    timing.add_argument('--movie-timing', choices=MOVIE_TIMING_MODES,
+                        help="use each movie's timestamps; lyndsey also allows exposure + 5 ms estimates for labelled 1024-pixel crops")
     parser.add_argument('--axial-scale', type=float,
                         help='multiply exported z by this (true depth). Air objective + watery sample: 1.33 '
                              '(paraxial n_sample/n_immersion; slightly larger at high NA). Default 1 (stage units)')
     parser.add_argument('--no-field-correction', action='store_true',
                         help='do not learn a per-movie field map of lobe separation (Config.field_correction)')
     parser.add_argument('--offset', action='append', default=[], metavar='NAME=X,Y',
-                        help="sensor position of a cropped image's top-left pixel; NAME is 'calibration' or a "
-                             "movie name (default: crops assumed centred on the sensor)")
+                        help="sensor position of a cropped image's top-left pixel. Use 'calibration' for the "
+                             "z scan, or a movie name. 'movie:calibration' selects a movie named calibration. "
+                             "The default uses the matching acquisition ROI or a centred sensor crop.")
+    parser.add_argument('--frame-interval-source', help='provenance of an explicit --frame-interval, e.g. a saved estimate')
     args = parser.parse_args(argv)
+    if args.frame_interval_source and args.frame_interval is None:
+        parser.error('--frame-interval-source requires --frame-interval')
     PROGRESS.open(args.status_file)
     try:
-        return _run(args, parser)
+        with ExitStack() as resources:
+            return _run(args, parser, resources)
+    except OutputBusy:
+        raise  # another process owns this output and its progress file
     except Exception as exc:
         PROGRESS.update('error', 1., str(exc), state='error', error=f'{type(exc).__name__}: {exc}')
         raise
 
 
-def _run(args, parser):
+def check_fit_inputs(path, expected, camera):
+    if file_version(path) != expected:
+        raise ValueError(f'{path.name}: the source image changed during the analysis; rerun using the current files')
+    if camera:
+        record = camera['map']
+        size, mtime, file_id = file_version(Path(record['file']))
+        if (size, str(mtime), str(file_id)) != (record['file_size'], record['file_mtime_ns'], record['file_id']):
+            raise ValueError(f"{path.name}: the camera map changed during the analysis; rerun using the current calibration")
+
+
+def _run(args, parser, resources):
     settings = json.loads(args.config.read_text()) if args.config else {}
     for key, value in (('pixel_size_um', args.pixel_size), ('z_step_um', args.z_step), ('sensor_size_px', args.sensor_size),
                        ('z_zero', args.z_zero), ('z_range_um', args.z_range), ('axial_scale', args.axial_scale)):
@@ -2785,66 +3023,148 @@ def _run(args, parser):
     cfg = Config(**settings)
     movie_settings = {}
     if args.movie_config:
-        text = args.movie_config
-        movie_settings = json.loads(Path(text).read_text() if Path(text).is_file() else text)
+        text = args.movie_config.strip()
+        movie_settings = json.loads(text if text.startswith('{') else Path(text).read_text(encoding='utf-8'))
     if args.camera:
-        if not args.camera.is_file():
-            parser.error(f'camera file not found: {args.camera}')
         movie_settings = {**movie_settings, 'noise_model': 'poisson', 'camera_file': str(args.camera.resolve())}
     # {"per_movie": {name: {...}}} inside the movie config: settings for single movies, e.g. a dim
     # 1 ms movie analysed together with a bright 5 ms one
     per_movie = movie_settings.pop('per_movie', {}) or {}
     cfg_movie = Config(**{**settings, **movie_settings})
-    if str(cfg.z_zero).lower() not in ('auto', 'middle'):
-        try:
-            float(cfg.z_zero)
-        except ValueError:
-            parser.error("--z-zero must be 'auto', 'middle' or an angle in degrees")
     if args.workers < 1 or cfg.z_step_um <= 0 or cfg.min_separation >= cfg.max_separation:
         parser.error('Workers and Z step must be positive; separation bounds must be ordered')
     movie_paths = {}
+    used_names = set()
     for spec in args.movie:
-        name, _, path = spec.rpartition('=') if '=' in spec else ('', '', spec)
+        name, _, path = spec.partition('=') if '=' in spec and not Path(spec).is_absolute() else ('', '', spec)
         path = Path(path)
-        name = name or path.name.split('.')[0].replace('_MMStack_Pos0', '')
+        name = name or tiff_stem(path)
+        try:
+            movie_file_stem(name)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if name.casefold() in used_names:
+            parser.error(f'movie name {name!r} appears twice. Give each movie a distinct name with --movie NAME=PATH.')
+        used_names.add(name.casefold())
         movie_paths[name] = path
-    movie_paths = movie_paths or dict(DEFAULT_MOVIES)
-    for path in [args.calibration, *movie_paths.values()]:
-        if not path.exists():
-            parser.error(f'File not found: {path}')
-    offsets = {}
-    for spec in args.offset:
-        name, _, xy = spec.partition('=')
-        offsets[name.strip()] = tuple(float(v) for v in xy.split(','))
-    def offset_of(name, path):
-        return offsets.get(name, image_offset(path, cfg.sensor_size_px))
-    if args.output is None:
-        import user_settings
-        args.output = user_settings.results_dir()/time.strftime('pipeline_%Y%m%d-%H%M%S')
-    out = args.output.resolve(); out.mkdir(parents=True, exist_ok=True)
-    calibration_offset = offset_of('calibration', args.calibration)
-    if cfg.axial_scale <= 0:
-        parser.error('--axial-scale must be positive')
-    run_info = dict(version=VERSION, pixel_size_um=cfg.pixel_size_um, z_step_um=cfg.z_step_um, axial_scale=cfg.axial_scale,
-                    z_convention=Z_CONVENTION, z_direction=Z_CONVENTION_TEXT, sensor_size_px=cfg.sensor_size_px,
-                    calibration=dict(path=str(args.calibration.resolve()), offset=calibration_offset,
-                                     shape=list(stack_reader(args.calibration).shape)),
-                    movies={n: dict(path=str(p.resolve()), offset=offset_of(n, p), shape=list(stack_reader(p).shape))
-                            for n, p in movie_paths.items()})
-    run_info['movie_settings'] = movie_settings
+    if not movie_paths and not args.calibration_only:
+        movie_paths = dict(DEFAULT_MOVIES)
     for name in per_movie:
         if name not in movie_paths:
             parser.error(f'--movie-config per_movie names an unknown movie: {name}')
+    movie_configs = {name: replace(cfg_movie, **per_movie.get(name, {})) for name in movie_paths}
+    for path in [args.calibration, *movie_paths.values()]:
+        if not path.exists():
+            parser.error(f'File not found: {path}')
+        resources.callback(_READERS.pop, str(path.absolute()), None)
+    calibration_version = file_version(args.calibration)
+    movie_versions = {n: file_version(p) for n, p in movie_paths.items()}
+    nplanes = frame_count(args.calibration)
+    planes = None
+    if args.calibration_planes is not None:
+        try:
+            planes = calibration_plane_range(args.calibration_planes, nplanes)
+        except ValueError as exc:
+            parser.error(str(exc))
+    camera_records = {}
+    for name, config in movie_configs.items():
+        if config.noise_model == 'poisson':
+            if not config.camera_file:
+                raise ValueError(f'{name}: the camera noise model requires a fitter map')
+            record = resolve_camera(config.camera_file, movie_paths[name])
+            selected = record['map']['file']
+            movie_configs[name] = replace(config, camera_file=selected)
+            per_movie[name] = {**per_movie.get(name, {}), 'noise_model': 'poisson', 'camera_file': selected}
+            camera_records[name] = record
+            print(f"{name}: camera map {Path(selected).name} ({record['selection']})", flush=True)
+            if record['conflicts']:
+                print(f"WARNING: {name}: " + '; '.join(record['conflicts']), flush=True)
+    calibration_camera = None
+    if cfg.noise_model == 'poisson':
+        if not cfg.camera_file:
+            raise ValueError('The calibration stack noise model requires a fitter map')
+        calibration_camera = resolve_camera(cfg.camera_file, args.calibration)
+        cfg = replace(cfg, camera_file=calibration_camera['map']['file'])
+        if calibration_camera['conflicts']:
+            print('WARNING: calibration: ' + '; '.join(calibration_camera['conflicts']), flush=True)
+    timings = {name: resolve_movie_timing(path, args.movie_timing) for name, path in movie_paths.items()} if args.movie_timing else {}
+    if args.frame_interval_source:
+        timings = {name: dict(frame_interval_ms=args.frame_interval, frame_interval_source=args.frame_interval_source)
+                   for name in movie_paths}
+    offsets = {}
+    for spec in args.offset:
+        name, _, xy = spec.partition('=')
+        name = name.strip()
+        if name == 'calibration':
+            name = None  # the scan and a movie of that name can have different crop origins
+        elif name.startswith('movie:'):
+            name = name.removeprefix('movie:')
+        if name is not None and name not in movie_paths:
+            parser.error(f'--offset names an unknown movie: {name}')
+        if name in offsets:
+            parser.error(f'--offset specified twice for {name or "the calibration scan"}')
+        try:
+            x, y = map(float, xy.split(','))
+            if not np.isfinite([x, y]).all():
+                raise ValueError
+        except ValueError:
+            parser.error(f'--offset needs two finite sensor coordinates: {spec}')
+        offsets[name] = (x, y)
+    def origin_of(name, path, config):
+        return (offsets[name], 'explicit --offset') if name in offsets else image_origin(path, config.sensor_size_px)
+    if args.output is None:
+        import user_settings
+        out = create_run_directory(user_settings.results_dir()/time.strftime('pipeline_%Y%m%d-%H%M%S')).resolve()
+    else:
+        out = args.output.resolve()
+        out.mkdir(parents=True, exist_ok=True)
+    resources.enter_context(analysis_output_lock(out))
+    calibration_offset, calibration_origin_source = origin_of(None, args.calibration, cfg)
+    movie_origins = {n: origin_of(n, p, movie_configs[n]) for n, p in movie_paths.items()}
+    if cfg.noise_model == 'poisson' and cfg.camera_file:
+        # The explicit --offset takes precedence over a camera origin supplied in the config file.
+        camera_settings = {} if None in offsets else settings
+        cfg = replace(cfg, camera_offset_x=camera_settings.get('camera_offset_x', calibration_offset[0]),
+                      camera_offset_y=camera_settings.get('camera_offset_y', calibration_offset[1]))
+    run_info = dict(version=VERSION, pixel_size_um=cfg.pixel_size_um, z_step_um=cfg.z_step_um, axial_scale=cfg.axial_scale,
+                    z_convention=Z_CONVENTION, z_direction=Z_CONVENTION_TEXT, drift_reference=MEDIAN_DRIFT,
+                    sensor_size_px=cfg.sensor_size_px,
+                    calibration=dict(path=str(args.calibration.resolve()), settings=asdict(cfg), localization_state='pending', offset=calibration_offset, offset_source=calibration_origin_source,
+                                     shape=list(stack_reader(args.calibration).shape)),
+                    movies={n: dict(name=n, path=str(p.resolve()), localization_state='pending', offset=movie_origins[n][0], offset_source=movie_origins[n][1], shape=list(stack_reader(p).shape),
+                                    pixel_size_um=movie_configs[n].pixel_size_um, axial_scale=movie_configs[n].axial_scale,
+                                    sensor_size_px=movie_configs[n].sensor_size_px)
+                            for n, p in movie_paths.items()})
+    run_info['movie_settings'] = movie_settings
+    if planes is not None:
+        run_info['calibration']['planes'] = [planes.start+1, planes.stop]
+    if calibration_camera:
+        origins = ['camera configuration' if k in camera_settings else calibration_origin_source for k in ('camera_offset_x', 'camera_offset_y')]
+        calibration_camera['coverage'] = camera_coverage(calibration_camera, run_info['calibration']['shape'],
+                                                        (cfg.camera_offset_x, cfg.camera_offset_y), origins)
+        run_info['calibration']['camera_calibration'] = calibration_camera
+    for name, config in movie_configs.items():
+        movie_offset, source = movie_origins[name]
+        camera_settings = {} if name in offsets else {**settings, **movie_settings, **per_movie.get(name, {})}
+        origin = tuple(camera_settings.get(key, value) for key, value in zip(('camera_offset_x', 'camera_offset_y'), movie_offset))
+        movie_configs[name] = replace(config, camera_offset_x=origin[0], camera_offset_y=origin[1])
+        if name in camera_records:
+            record = camera_records[name]
+            sources = ['camera configuration' if k in camera_settings else source for k in ('camera_offset_x', 'camera_offset_y')]
+            record['coverage'] = camera_coverage(record, run_info['movies'][name]['shape'], origin, sources)
+            run_info['movies'][name]['camera_calibration'] = record
+    run_info['frame_interval_ms'] = args.frame_interval
+    for name, timing in timings.items():
+        run_info['movies'][name]['motion_timing'] = timing
+        print(f"{name}: {timing['frame_interval_ms']:.6g} ms/frame ({timing['frame_interval_source']})", flush=True)
+    for name in per_movie:
         run_info['movies'][name]['settings'] = per_movie[name]
-    (out/'run_info.json').write_text(json.dumps(run_info, indent=2))
+    if args.calibration_only:
+        run_info['movies'] = {}
+    with result_publish_lock(out):
+        write_json_atomic(out/'run_info.json', run_info)
     cal_dir = (args.calibration_cache or out).resolve()
     PROGRESS.update('calibration', 0., 'fitting calibration planes', output=out)
-    planes = None
-    if args.calibration_planes:
-        a, _, b = args.calibration_planes.partition(':')
-        planes = list(range(int(a)-1, int(b)))
-        run_info['calibration']['planes'] = [int(a), int(b)]
-        (out/'run_info.json').write_text(json.dumps(run_info, indent=2))
     # Progress bar: each step's share is its expected share of the time, so the percentage (and the time
     # left estimated from it) tracks the clock: the calibration planes still to fit (cached ones are free),
     # then per movie frames x image size; within a movie field map / fitting / recovery / writing take
@@ -2852,7 +3172,7 @@ def _run(args, parser):
     def mpx(p):
         h, w = stack_reader(p).shape[-2:]
         return h*w/1.05e6
-    n_cal = len(planes) if planes else frame_count(args.calibration)
+    n_cal = len(planes) if planes is not None else nplanes
     cal_w = (n_cal-cached_frame_count(args.calibration, cal_dir/'cache_calibration', cfg, None, planes))*mpx(args.calibration)+2
     mov_w = {} if args.calibration_only else {n: 1.5*frame_count(p)*mpx(p) for n, p in movie_paths.items()}
     motion_w = 0 if (args.calibration_only or args.no_motion) else .08*sum(mov_w.values())
@@ -2861,11 +3181,16 @@ def _run(args, parser):
                              progress=(0., .95*share(cal_w)), planes=planes)
     PROGRESS.update('calibration', .95*share(cal_w), 'building the calibration curve', output=out)
     cal = calibrate(rows, frame_count(args.calibration), cfg, calibration_offset)
-    cal['templates'], cal['template_counts'] = build_templates(cal, args.calibration)
-    np.savez_compressed(out/'calibration.npz', **cal)
+    cal['templates'], cal['template_counts'] = build_templates(cal, args.calibration, cfg=cfg)
+    check_fit_inputs(args.calibration, calibration_version, calibration_camera)
+    with atomic_output(out/'calibration.npz') as handle:
+        np.savez_compressed(handle, **cal)
+    run_info['calibration']['localization_state'] = 'complete'
+    write_json_atomic(out/'run_info.json', run_info)
     model = CalibrationModel(cal['dense_z'], cal['dense_a'], cal['dense_sep'], cal['z_limits'])
     print(f"Calibration: {cal['selected_tracks']} beads, z reported for {cal['z_limits'][0]:.1f}..{cal['z_limits'][1]:.1f} µm; z = 0: {cal['z_zero']}", flush=True)
     movies, summary = [], {'version': VERSION, 'calibration_selected_beads': cal['selected_tracks'],
+        'calibration_template_planes': int(np.count_nonzero(cal['template_counts'])),
         'lateral_model': dict(terms=LATERAL_TERMS, dx=np.round(cal['lateral_coef'][0], 5).tolist(),
                               dy=np.round(cal['lateral_coef'][1], 5).tolist(),
                               residual_sd_px=np.round(cal['lateral_residual_sd_px'], 3).tolist()),
@@ -2874,6 +3199,11 @@ def _run(args, parser):
         'z_units': 'stage µm (calibration units)' if cfg.axial_scale == 1 else
                    f'true depth: stage µm x {cfg.axial_scale:g} in all exported z columns; summary values are in stage µm',
         'movies': {}}
+    if any(config.axial_scale != cfg.axial_scale for config in movie_configs.values()):
+        summary['z_units'] = 'Calibration and summary depths are in stage µm. Exported movie depths use each movie’s axial_scale.'
+    if not summary['calibration_template_planes']:
+        summary['warnings'] = ['No calibration plane had three isolated reference beads for template scoring. '
+                               'Template scores are unavailable and template-based rejection is skipped.']
     # the calibration slide's tilt, removed from the calibration (it concerns only that slide)
     gx, gy = cal['sample_tilt_um_per_px']
     h, w = stack_reader(args.calibration).shape[-2:]
@@ -2890,13 +3220,13 @@ def _run(args, parser):
     if not args.calibration_only:
         base = share(cal_w)
         for i, (name, path) in enumerate(movie_paths.items()):
+            check_fit_inputs(path, movie_versions[name], camera_records.get(name))
             if i:
                 base += span
             span = share(mov_w[name])
             movie_offset = run_info['movies'][name]['offset']
             # movies use the movie settings; the camera maps are placed with this movie's sensor offset
-            cfg = replace(cfg_movie, **per_movie.get(name, {}),
-                          camera_offset_x=float(movie_offset[0]), camera_offset_y=float(movie_offset[1]))
+            cfg = movie_configs[name]
             PROGRESS.update(name, base, 'measuring the lobe-separation field map', output=out)
             if cfg.field_correction:
                 field_coef, field_stats = estimate_field_separation(path, cfg, model, args.workers, movie_offset)
@@ -2905,7 +3235,8 @@ def _run(args, parser):
             movie_model = model.with_field(field_coef, movie_offset, cfg.sensor_size_px)
             print(f"{name}: field separation map from {field_stats.get('beads')} isolated beads, "
                   f"offset range {field_stats.get('range_over_image_px')} px", flush=True)
-            rows, diag = localize_stack(path, out/f'cache_{name}', cfg, args.workers, movie_model, name,
+            movie_cache = out/'movie_caches'/name if name.casefold() == 'calibration' else out/f'cache_{name}'
+            rows, diag = localize_stack(path, movie_cache, cfg, args.workers, movie_model, name,
                                         progress=(base+.2*span, .45*span))
             detected = len(rows)
             PROGRESS.update(name, base+.65*span, 'tracking and track-guided recovery', output=out)
@@ -2930,10 +3261,12 @@ def _run(args, parser):
                 if len(r):
                     r[:, C['zPrecisionUm']] = r[:, C['anglePrecisionDeg']]/np.maximum(np.abs(movie_model.slope(r[:, 7])), 1e-6)
             frames = rows[:, 8].astype(int)
-            tasks = [(str(path), f-1, rows[frames == f], cal['templates'], cal['z']) for f in np.unique(frames)]
-            with ProcessPoolExecutor(max_workers=args.workers) as pool:
-                for f, s in pool.map(score_frame, tasks):
-                    rows[frames == f, C['templateScore']] = s
+            rows[:, C['templateScore']] = np.nan
+            if summary['calibration_template_planes'] and len(rows):
+                tasks = [(str(path), f-1, rows[frames == f], cal['templates'], cal['z']) for f in np.unique(frames)]
+                with ProcessPoolExecutor(max_workers=args.workers) as pool:
+                    for f, s in pool.map(score_frame, tasks, repeat(cfg)):
+                        rows[frames == f, C['templateScore']] = s
             rows, rejected, reasons = split_transient(rows, cfg)
             rejected = np.vstack((rejected, jumps))
             reasons = np.r_[reasons, np.full(len(jumps), 4)]
@@ -2941,13 +3274,25 @@ def _run(args, parser):
             lateral[:, 2], lateral[:, 5] = lateral_correction(rows, cal['lateral_coef'], movie_offset, cfg.sensor_size_px)
             drift = estimate_drift(lateral, frame_count(path), cfg.drift_z_smooth_frames)
             dz_raw = estimate_drift(lateral, frame_count(path))[:, 2]
+            check_fit_inputs(path, movie_versions[name], camera_records.get(name))
             save_payload(out/f'{name}_payload.mat', rows, rejected, cal, cfg, diag, history, drift, reasons,
-                         args.calibration, movie_offset, path, dz_raw=dz_raw)
+                         args.calibration, movie_offset, path, dz_raw=dz_raw, camera_calibration=camera_records.get(name))
+            native = out/f'{name}_localizations.mat'
+            if native.is_file():
+                previous = create_run_directory(out/'previous_native'/time.strftime('%Y%m%d-%H%M%S'))/native.name
+                replace_output(native, previous)
+                run_info['movies'][name]['previous_native_table'] = previous.relative_to(out).as_posix()
+                print(f'{name}: previous MATLAB table retained at {previous}', flush=True)
+            run_info['movies'][name]['localization_state'] = 'complete'
+            write_json_atomic(out/'run_info.json', run_info)
             movies.append((name, path, rows))
             lengths = np.unique(rows[:, 9], return_counts=True)[1]
             status = rows[:, C['zStatus']]
-            per_frame = np.bincount(rows[:, 8].astype(int))[1:]
-            summary['movies'][name] = dict(localizations=len(rows), per_frame_min_median_max=[int(per_frame.min()), float(np.median(per_frame)), int(per_frame.max())],
+            per_frame = np.bincount(rows[:, 8].astype(int), minlength=len(drift)+1)[1:]
+            scores = rows[:, C['templateScore']]
+            scores = scores[np.isfinite(scores)]
+            summary['movies'][name] = dict(localizations=len(rows), pixel_size_um=cfg.pixel_size_um, axial_scale=cfg.axial_scale,
+                per_frame_min_median_max=[int(per_frame.min()), float(np.median(per_frame)), int(per_frame.max())],
                 detected_first_pass=detected, recovered=int(rows[:, C['recovered']].sum()),
                 rejected_transient_localizations=int(np.sum(reasons == 1)),
                 rejected_low_quality_localizations=int(np.sum(reasons == 2)),
@@ -2957,29 +3302,33 @@ def _run(args, parser):
                 valid_z=int(np.sum(status == 0)), resolved_by_separation_z=int(np.sum(status == 3)),
                 out_of_range_z=int(np.sum(status == 1)), ambiguous_z=int(np.sum(status == 2)),
                 tracks=len(lengths), full_length_tracks=int(np.sum(lengths == len(per_frame))),
-                median_track_length=float(np.median(lengths)), tracks_at_least_10_frames=int(np.sum(lengths >= 10)),
+                median_track_length=float(np.median(lengths)) if len(lengths) else None, tracks_at_least_10_frames=int(np.sum(lengths >= 10)),
                 endpoint_risk_localizations=int(np.sum((rows[:, 7] < cal['z_limits'][0]+4) | (rows[:, 7] > cal['z_limits'][1]-4))),
                 jointly_fitted_localizations=int(np.sum(rows[:, C['jointEmitterCount']] > 1)),
                 shared_lobe_localizations=int(np.nansum(rows[:, C['sharedLobe']])),
-                template_score_median=float(np.nanmedian(rows[:, C['templateScore']])),
+                template_score_median=float(np.median(scores)) if len(scores) else None,
                 max_abs_drift_px=float(np.abs(drift[:, :2]).max()), max_abs_drift_z_um=float(np.abs(drift[:, 2]).max()),
                 field_separation=dict(terms=FIELD_TERMS, coef=np.round(field_coef, 4).tolist(), **field_stats),
                 recovery_history=history)
             field_maps.append((name, path, movie_model, rows))
-    plots(out, cal, movies) if movies else None
+    plots(out, cal, movies)
     field_plots(out, field_maps) if field_maps else None
-    (out/'summary.json').write_text(json.dumps(summary, indent=2))
+    write_json_atomic(out/'summary.json', summary)
     if not args.calibration_only and not args.no_motion:
         # motion analysis of the tracks (track_analysis.py); optional, never fails the run
         PROGRESS.update('motion', share(cal_w+sum(mov_w.values())), 'classifying track motion and finding when beads move',
                         output=out)
         try:
             import track_analysis
-            track_analysis.analyse(out, frame_interval_ms=args.frame_interval)
+            motion = track_analysis.analyse(out, frame_interval_ms=None if timings else args.frame_interval, use_run_timing=bool(timings))
+            skipped = {name: entry['reason'] for name, entry in motion.items() if entry.get('status') == 'skipped'}
+            if skipped:
+                summary['motion_skipped'] = skipped
+                write_json_atomic(out/'summary.json', summary)
         except Exception as exc:
             summary['warnings'] = summary.get('warnings', [])+[f'motion analysis failed ({exc}); '
                                                                'run track_analysis.py or use the explorer to retry']
-            (out/'summary.json').write_text(json.dumps(summary, indent=2))
+            write_json_atomic(out/'summary.json', summary)
             print(f'WARNING: motion analysis failed: {exc}', flush=True)
     if not args.calibration_only and not args.no_matlab:
         args.matlab = args.matlab or find_matlab()
@@ -2992,7 +3341,7 @@ def _run(args, parser):
             except Exception as exc:
                 summary['warnings'] = summary.get('warnings', []) + [f'MATLAB table export failed ({exc}); the CSV '
                                                                      f'and *_payload.mat results are complete']
-                (out/'summary.json').write_text(json.dumps(summary, indent=2))
+                write_json_atomic(out/'summary.json', summary)
                 print(f'WARNING: MATLAB table export failed: {exc}', flush=True)
         else:
             print(f'MATLAB not found{f" at {args.matlab}" if args.matlab else ""}; skipped the native table export', flush=True)

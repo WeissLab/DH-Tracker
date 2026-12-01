@@ -2,8 +2,9 @@
 import { PX_UM } from './state.js';
 import { lowerBound, percentile } from './util.js';
 
-export const OPTIONAL = ['residualRMS', 'minLobeSNR', 'jointEmitterCount', 'lobeSeparationPixels', 'zStatus', 'recovered', 'trackLength', 'flag',
-  'pMoving', 'motionClass', 'framesMoving', 'speedWhileMoving', 'dTrack', 'stage', 'refDx', 'refDy', 'refDz', 'refSdX', 'refSdY', 'refSdZ',
+const motionColumns = new Set(['pMoving', 'motionClass', 'framesMoving', 'speedWhileMoving', 'dTrack', 'stage',
+  'refDx', 'refDy', 'refDz', 'refSdX', 'refSdY', 'refSdZ']);
+export const OPTIONAL = ['residualRMS', 'minLobeSNR', 'jointEmitterCount', 'lobeSeparationPixels', 'zStatus', 'recovered', 'trackLength', 'flag', ...motionColumns,
   'xPrecisionPx', 'yPrecisionPx', 'zPrecisionUm'];
 export const MOTION_FILTERS = { all: null, directed: 2, confined: 1, brownian: 0 };
 
@@ -58,7 +59,8 @@ export function buildDataset(json, nFramesMovie) {
   has.corrCols = 'xCorrected' in cols && 'yCorrected' in cols;
 
   const ds = {
-    n, cols, columns: json.columns, source: json.source, has, frame, tid, ids, kOf, rowTrack, trackRows,
+    n, cols, columns: json.columns, source: json.source, motionTiming: json.motion_timing, has, frame, tid, ids, kOf, rowTrack, trackRows,
+    refinementModels: json.refinement_models,
     nFrames, fstart, frameRows, zValid, recovered,
     orig: json.orig || null,                 // row index into the server CSV (subset datasets)
     pipelineTid: json.pipelineTid || null,   // original track ids when re-tracked
@@ -109,7 +111,7 @@ export function trackBrightness(ds, radius = 150) {
 // row index in the server's CSV (for exports)
 export const origRow = (ds, r) => (ds.orig ? ds.orig[r] : r);
 
-// Coordinates. Three independent switches, coords = {corr, xy, z}:
+// Coordinate switches: corr, xy, z and refined.
 //    corr -> xCorrected, yCorrected (lateral shift-with-z removed) instead of xMean, yMean
 //    xy   -> minus the frame's whole-field XY drift (dx, dy); the movie frames are shifted too
 //    z    -> zMicrons minus the frame's whole-field z drift (dz)
@@ -127,7 +129,7 @@ export function coordLabel(c) {
 export function setCoords(ds, coords, drift) {
   const { n, cols, frame, has } = ds;
   const c = { corr: !!coords.corr && has.corrCols, xy: !!coords.xy && !!drift, z: !!coords.z && !!drift,
-    refined: !!coords.refined && !!has.refDx };
+    refined: !!coords.refined && has.refDx && has.refDy && has.refDz };
   ds.coords = c;
   ds.coordLabel = coordLabel(c);
   ds.stabilized = c.xy;
@@ -143,19 +145,27 @@ export function setCoords(ds, coords, drift) {
     X[i] = c.xy ? x - fdx[i] : x;
     Y[i] = c.xy ? y - fdy[i] : y;
     Z[i] = c.z ? cols.zMicrons[i] - fdz[i] : cols.zMicrons[i];
-    if (c.refined && Number.isFinite(cols.refDx[i])) { X[i] += cols.refDx[i]; Y[i] += cols.refDy[i]; Z[i] += cols.refDz[i]; }
+    if (c.refined) {
+      if (Number.isFinite(cols.refDx[i])) X[i] += cols.refDx[i];
+      if (Number.isFinite(cols.refDy[i])) Y[i] += cols.refDy[i];
+      if (Number.isFinite(cols.refDz[i])) Z[i] += cols.refDz[i];
+    }
   }
   ds.X = X; ds.Y = Y; ds.Z = Z;
   // per-localization SDs of X, Y (px) and Z (µm): the smoother's when refined, else the reported precision
-  const pick = (ref, rep, fallback) => {
+  const pick = (shift, ref, rep, fallback) => {
     const o = new Float64Array(n);
     for (let i = 0; i < n; i++) {
-      const v = c.refined && has[ref] ? cols[ref][i] : has[rep] ? cols[rep][i] : NaN;
-      o[i] = Number.isFinite(v) && v > 0 ? v : fallback;
+      const refined = c.refined && Number.isFinite(cols[shift][i]) ? cols[ref]?.[i] : NaN;
+      const measured = cols[rep]?.[i];
+      o[i] = Number.isFinite(refined) && refined > 0 ? refined
+        : Number.isFinite(measured) && measured > 0 ? measured : fallback;
     }
     return o;
   };
-  ds.sdX = pick('refSdX', 'xPrecisionPx', 0.1); ds.sdY = pick('refSdY', 'yPrecisionPx', 0.1); ds.sdZ = pick('refSdZ', 'zPrecisionUm', 0.5);
+  ds.sdX = pick('refDx', 'refSdX', 'xPrecisionPx', 0.1);
+  ds.sdY = pick('refDy', 'refSdY', 'yPrecisionPx', 0.1);
+  ds.sdZ = pick('refDz', 'refSdZ', 'zPrecisionUm', 0.5);
   if (!c.xy) { fdx.fill(0); fdy.fill(0); }   // drawing is shifted only with the XY-stabilized frames
   const sub = (a, d) => { const o = new Float64Array(n); for (let i = 0; i < n; i++) o[i] = a[i] - d[i] - 0.5; return o; };
   ds.ux = sub(cols.xMean, fdx); ds.uy = sub(cols.yMean, fdy);
@@ -167,10 +177,19 @@ export function setCoords(ds, coords, drift) {
 // build a JSON-like column table for a subset of rows (optionally overriding track ids)
 export function subsetJson(json, rows, trackIds = null) {
   const data = {};
-  for (const c of json.columns) { const src = json.data[c]; data[c] = Array.from(rows, (r) => src[r]); }
+  const columns = trackIds ? json.columns.filter(c => !motionColumns.has(c) && c !== 'trackLength') : json.columns;
+  for (const c of columns) { const src = json.data[c]; data[c] = Array.from(rows, (r) => src[r]); }
   let pipelineTid = null;
-  if (trackIds) { pipelineTid = Float64Array.from(rows, (r) => json.data.track_number[r]); data.track_number = Array.from(rows, (r) => trackIds[r]); }
-  return { columns: json.columns, n: rows.length, source: json.source, data, orig: Int32Array.from(rows), pipelineTid };
+  if (trackIds) {
+    pipelineTid = Float64Array.from(data.track_number);
+    data.track_number = Array.from(rows, r => trackIds[r]);
+    const lengths = new Map();
+    for (const id of trackIds) lengths.set(id, (lengths.get(id) || 0) + 1);
+    data.trackLength = data.track_number.map(id => lengths.get(id));
+    columns.push('trackLength');
+  }
+  return { columns, n: rows.length, source: json.source, motion_timing: trackIds ? null : json.motion_timing,
+    data, orig: Int32Array.from(rows), pipelineTid };
 }
 
 // drift table -> fast per-frame lookup
@@ -267,10 +286,32 @@ function trackStats(ds, id, rows) {
   if (has.motionClass) {
     const c = ds.cols;
     s.motion = c.motionClass[rows[0]];
-    s.speed = c.speedWhileMoving[rows[0]];
-    let mv = 0;
-    for (let j = 0; j < m; j++) if (c.pMoving[rows[j]] > 0.5) mv++;
-    s.moving = mv;
+    s.speed = c.speedWhileMoving?.[rows[0]];
+    if (has.pMoving) {
+      let above = 0, ties = 0, fitted = 0;
+      for (const r of rows) {
+        const p = c.pMoving[r];
+        if (Number.isFinite(p)) fitted++;
+        if (p > .5) above++;
+        if (p === .5) ties++;
+      }
+      s.moving = fitted ? above : NaN;
+      const total = c.framesMoving?.[rows[0]];
+      if (ties && Number.isInteger(total)) {
+        // Legacy state files rounded probabilities to four decimals, while the track total
+        // used full precision. Only assign tied frames where the saved total determines them.
+        let allAbove = 0, allTies = 0;
+        for (const r of ds.trackRows[ds.kOf.get(id)]) {
+          if (c.pMoving[r] > .5) allAbove++;
+          if (c.pMoving[r] === .5) allTies++;
+        }
+        const missing = total - allAbove;
+        if (missing >= 0 && missing <= allTies) {
+          s.moving = above + Math.max(0, missing - (allTies - ties));
+          s.movingMax = above + Math.min(missing, ties);
+        }
+      }
+    }
   }
   return s;
 }

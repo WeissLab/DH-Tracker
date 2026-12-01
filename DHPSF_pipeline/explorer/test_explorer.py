@@ -30,12 +30,234 @@ def write(p: Path, header: str, rows):
 
 
 class LoaderTests(unittest.TestCase):
+    def test_directional_stage_results_need_the_physical_z_convention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for suffix in ['track_motion', 'motion_states']:
+                (root/f'bead_{suffix}.csv').write_text('header\n')
+            report = root/'track_motion_summary.json'
+            report.write_text(json.dumps({'bead': {'stages': {'names': ['indent']}}}))
+            self.assertEqual(app.motion_state(root, 'bead'), 'stale')
+            (root/'run_info.json').write_text('{"z_convention":"up"}')
+            self.assertEqual(app.motion_state(root, 'bead'), 'current')
+            report.write_text(json.dumps({'bead': {'stages': {'direction_requires_refit': True}}}))
+            self.assertEqual(app.motion_state(root, 'bead'), 'stale')
+            report.write_text(json.dumps({'bead': {'stages': {'direction_z_convention':'up'}}}))
+            self.assertEqual(app.motion_state(root, 'bead'), 'current')
+    def test_motion_uses_same_pixel_size_as_selected_movie(self):
+        from scipy.io import savemat
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = app.State(root, {})
+            info = dict(pixel_size_um=.63, movies=['bead'])
+            (root/'run_info.json').write_text(json.dumps(info))
+            for suffix in ['track_motion', 'motion_states']:
+                (root/f'bead_{suffix}.csv').write_text('header\n')
+            report = root/'track_motion_summary.json'
+            report.write_text(json.dumps({'bead': {'tracks': 1}}))
+            self.assertEqual(app.motion_state(root, 'bead'), 'current')
+            self.assertEqual(app.run_entry('legacy', root)['movies'], ['bead'])
+            self.assertEqual(app.run_movies(root), ({'bead': root/'bead.tif'}, .63))
+            payload = root/'bead_payload.mat'
+            savemat(payload, {'metadataJSON': json.dumps({'configuration': {'pixel_size_um': .315}})})
+            legacy = app.motion_info(state, 'bead')
+            self.assertTrue(legacy['pixel_size_stale'])
+            self.assertEqual(legacy['state'], 'stale')
+            report.write_text(json.dumps({'bead': {'tracks': 1, 'pixel_size_um': .315}}))
+            self.assertEqual(app.motion_state(root, 'bead'), 'current')
+            info['movies'] = {'bead': {'pixel_size_um': .4}}
+            (root/'run_info.json').write_text(json.dumps(info))
+            self.assertTrue(app.motion_info(state, 'bead')['pixel_size_stale'])
+
+    def test_damaged_optional_payload_preserves_saved_scale_and_recovers_on_replacement(self):
+        from scipy.io import savemat
+        info = dict(pixel_size_um=.63, movies={'cells': {'settings': {'pixel_size_um': .315}}})
+        path = self.d/'cells_payload.mat'
+        path.write_bytes(b'partial MAT')
+        with self.assertWarnsRegex(RuntimeWarning, 'settings unavailable'):
+            px, source = app.movie_pixel_calibration(self.d, 'cells', info)
+        self.assertEqual(px, .315)
+        self.assertIn('run information', source)
+        self.assertIn(path.name, source)
+        savemat(path, {'metadataJSON': json.dumps({'configuration': {'min_snr': 3}})})
+        self.assertEqual(app.movie_pixel_calibration(self.d, 'cells', info), (.315, 'run information'))
+        savemat(path, {'metadataJSON': json.dumps({'configuration': {'pixel_size_um': .4}})})
+        self.assertEqual(app.movie_pixel_calibration(self.d, 'cells', info), (.4, 'saved movie configuration'))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name)
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_interrupted_motion_publication_is_hidden_until_both_tables_are_ready(self):
+        from unittest.mock import patch
+        import track_analysis as ta
+
+        csv = self.d / 'cells_localizations.csv'
+        write(csv, V1_HEADER, V1_ROWS)
+        state = app.State(self.d, {})
+        name = 'cells'
+        track = self.d / 'cells_track_motion.csv'
+        frames = self.d / 'cells_motion_states.csv'
+        stage = self.d / 'staging'
+        stage.mkdir()
+        def prepare(speed):
+            t, f = stage / track.name, stage / frames.name
+            write(t, 'track_number,motion_class,frames_moving,speed_while_moving,D', [f'1,directed,2,{speed},1'])
+            write(f, 'frame_number,track_number,p_moving', [f'1,1,{speed/10}'])
+            return t, f
+        def publish(speed):
+            ta._save_movie_summary(self.d, name, {'frame_interval_ms': speed}, staged=prepare(speed),
+                                   source_version=ta.file_version(csv))
+        publish(2)
+        self.assertEqual(state.loc(name)['data']['speedWhileMoving'][0], 2)
+        replace = ta.replace_output
+        def fail(staged, dst):
+            if dst == frames:
+                raise OSError('synthetic write failure')
+            replace(staged, dst)
+        with patch.object(ta, 'replace_output', fail), self.assertRaisesRegex(OSError, 'synthetic'):
+            publish(4)
+        self.assertEqual(app.motion_info(state, name)['state'], 'incomplete')
+        self.assertNotIn('pMoving', state.loc(name)['data'])
+        publish(6)
+        result = state.loc(name)['data']
+        self.assertEqual((result['pMoving'][0], result['speedWhileMoving'][0]), (.6, 6))
+        self.assertEqual(app.motion_info(state, name)['frame_interval_ms'], 6)
+        self.assertEqual(len(state._loc_cache), 1)
+        # A changed localization input leaves the last completed fit on disk.
+        with self.assertRaisesRegex(ValueError, 'changed during'):
+            ta._save_movie_summary(self.d, name, {}, staged=prepare(8), source_version=(0, 0, 0))
+        self.assertEqual(app.motion_info(state, name)['frame_interval_ms'], 6)
+
+    def test_motion_checksums_survive_a_copy_and_reject_changed_rows_with_same_timestamp(self):
+        import shutil
+        import track_analysis as ta
+        source = self.d / "bead_localizations.csv"
+        write(source, V1_HEADER, V1_ROWS)
+        stage = self.d / "stage"
+        stage.mkdir()
+        paths = [stage / f"bead_{suffix}.csv" for suffix in ("track_motion", "motion_states")]
+        for p in paths:
+            p.write_bytes(b"one\n")
+        ta._save_movie_summary(self.d, "bead", {}, staged=paths, source_version=ta.file_version(source))
+        copy = self.d / "copy"
+        copy.mkdir()
+        for p in self.d.glob("bead_*.csv"):
+            shutil.copyfile(p, copy / p.name)
+        shutil.copyfile(self.d/"track_motion_summary.json", copy/"track_motion_summary.json")
+        copied = copy / source.name
+        os.utime(copied, None)
+        self.assertEqual(app.motion_state(copy, "bead"), "current")
+        for path in (copied, copy/"bead_motion_states.csv"):
+            previous = path.read_bytes()
+            replacement = copy/"replacement.tmp"
+            replacement.write_bytes(bytes([previous[0] ^ 1])+previous[1:])
+            stat = path.stat()
+            os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            replacement.replace(path)
+            self.assertEqual(app.motion_state(copy, "bead"), "stale")
+            path.write_bytes(previous)
+            self.assertEqual(app.motion_state(copy, "bead"), "current")
+
+    def test_motion_requests_reuse_only_matching_running_settings(self):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        state = app.State(self.d, {})
+        entered, release = threading.Event(), threading.Event()
+        def process(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return SimpleNamespace(returncode=0, stdout='finished', stderr='')
+        with patch.object(app.subprocess, 'run', side_effect=process) as runner:
+            state.start_motion('cells', 6)
+            self.assertTrue(entered.wait(3))
+            try:
+                self.assertEqual(state.start_motion('cells', 6)['state'], 'running')
+                with self.assertRaises(app.HttpError) as exc:
+                    state.start_motion('cells', 15)
+                self.assertEqual(exc.exception.code, 409)
+                self.assertEqual(runner.call_count, 1)
+            finally:
+                release.set()
+
+    def test_skip_archives_the_previous_fit_and_recovers_from_an_interrupted_move(self):
+        from unittest.mock import patch
+        import track_analysis as ta
+
+        name, root = 'cells', self.d
+        source = root/'cells_localizations.csv'
+        write(source, V1_HEADER, V1_ROWS)
+        source_version = ta.file_version(source)
+        state = app.State(root, {})
+        stage = root/'stage'
+        stage.mkdir()
+        def publish(speed):
+            t, f = stage/'cells_track_motion.csv', stage/'cells_motion_states.csv'
+            write(t, 'track_number,motion_class,frames_moving,speed_while_moving,D', [f'1,directed,2,{speed},1'])
+            write(f, 'frame_number,track_number,p_moving', ['1,1,0.8'])
+            ta._save_movie_summary(root, name, {'time_unit': 's', 'frame_interval_ms': 10},
+                                   staged=(t, f), source_version=source_version)
+        def skip():
+            ta._save_movie_summary(root, name, dict(status='skipped', min_points=16, coordinates='raw',
+                                                    source_version=list(source_version[:2])), source_version=source_version)
+        publish(2)
+        file1, file2 = app.motion_files(root, name)
+        before = [f.read_bytes() for f in (file1, file2)]
+        self.assertEqual(state.loc(name)['data']['speedWhileMoving'][0], 2)
+        move = ta.replace_output
+        def interrupt(src, dst):
+            if src == file2:
+                raise OSError('interrupted archive')
+            move(src, dst)
+        with patch.object(ta, 'replace_output', interrupt), self.assertRaisesRegex(OSError, 'interrupted archive'):
+            skip()
+        self.assertEqual(app.motion_state(root, name), 'incomplete')
+        self.assertNotIn('pMoving', state.loc(name)['data'])
+        skip()
+        skipped = app.motion_info(state, name)
+        self.assertEqual(skipped['state'], 'skipped')
+        self.assertEqual(skipped['summary']['min_points'], 16)
+        self.assertIsNone(app.motion_files(root, name))
+        previous = root/skipped['summary']['previous_fit_folder']
+        self.assertEqual([(previous/f.name).read_bytes() for f in (file1, file2)], before)
+        self.assertEqual(json.loads((previous/'track_motion_summary.json').read_text())[name]['time_unit'], 's')
+        skip()
+        self.assertEqual(list(previous.parent.iterdir()), [previous])
+        self.assertEqual(app.motion_info(state, name)['summary']['previous_fit_folder'], skipped['summary']['previous_fit_folder'])
+        # A successful fit can also recover either interrupted archive move before publishing.
+        publish(6)
+        with patch.object(ta, 'replace_output', interrupt), self.assertRaises(OSError):
+            skip()
+        publish(8)
+        self.assertEqual(app.motion_state(root, name), 'current')
+        self.assertEqual(state.loc(name)['data']['speedWhileMoving'][0], 8)
+        self.assertEqual([(previous/f.name).read_bytes() for f in (file1, file2)], before)
+        skip()
+        write(source, V1_HEADER, V1_ROWS[:1])
+        self.assertEqual(app.motion_state(root, name), 'stale')
+        with self.assertRaisesRegex(ValueError, 'changed during'):
+            skip()
+
+    def test_motion_interval_follows_the_selected_movie(self):
+        from types import SimpleNamespace
+        state = SimpleNamespace(results=self.d, motion_job=lambda movie: {})
+        (self.d / 'run_info.json').write_text(json.dumps({'frame_interval_ms': 6, 'movies': {
+            'separate': {'motion_timing': {'frame_interval_ms': 10}}}}))
+        for name in ('cells', 'collagen', 'legacy'):
+            for suffix in ('_track_motion.csv', '_motion_states.csv'):
+                (self.d / (name + suffix)).touch()
+        entries = {'cells': {'frame_interval_ms': 15}, 'collagen': {'frame_interval_ms': None},
+                   'legacy': {'time_unit': 's'}}
+        (self.d / 'track_motion_summary.json').write_text(json.dumps(entries))
+        self.assertEqual(app.motion_info(state, 'cells')['frame_interval_ms'], 15)
+        self.assertIsNone(app.motion_info(state, 'collagen')['frame_interval_ms'])
+        self.assertIsNone(app.motion_info(state, 'legacy')['frame_interval_ms'])
+        self.assertEqual(app.motion_info(state, 'unanalysed')['frame_interval_ms'], 6)
+        self.assertEqual(app.motion_info(state, 'separate')['frame_interval_ms'], 10)
 
     def test_prefers_v2_file(self):
         write(self.d / "cells_payload.csv", V1_HEADER, V1_ROWS)
@@ -63,6 +285,14 @@ class LoaderTests(unittest.TestCase):
         self.assertIn("recovered", loc["columns"])
         np.testing.assert_array_equal(loc["data"]["recovered"], [1, 1, 1])
         self.assertTrue(np.isnan(loc["data"]["flag"]).all())   # non-numeric -> NaN
+
+    def test_browser_payload_preserves_small_uncertainties_and_probability_thresholds(self):
+        required = V1_HEADER + ',refSdX,xPrecisionPx,refDx,pMoving,dTrack'
+        write(self.d/'cells.csv', required, [V1_ROWS[0] + ',0.0000012,0.0000034,-0.0000057,0.5000000000000001,0.00000069'])
+        loc = app.load_localizations(self.d/'cells.csv')
+        payload = json.loads(app.localizations_to_json(loc))['data']
+        for key in ('refSdX', 'xPrecisionPx', 'refDx', 'pMoving', 'dTrack'):
+            self.assertEqual(payload[key], loc['data'][key].tolist())
 
     def test_missing_required_column(self):
         write(self.d / "bad.csv", "x1,x2,xMean", ["1,2,3"])
@@ -93,6 +323,187 @@ class LoaderTests(unittest.TestCase):
 
 
 class ExportTests(unittest.TestCase):
+    def test_stale_localizations_motion_or_drift_cannot_change_a_selection_at_export(self):
+        from types import SimpleNamespace
+        from scipy.io import loadmat
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            p = d/'cells_localizations.csv'
+            write(p, V1_HEADER, V1_ROWS)
+            state = app.State(d, {})
+            handler = SimpleNamespace(st=state, _movie=lambda _: None, _json=lambda res: res,
+                                      _err=lambda code, msg: {'error': code})
+            def selection():
+                loc, drift = state.loc('cells'), state.drift('cells')
+                return dict(movie='cells', rows=[0], localization_version=json.loads(loc['json'])['table_version'],
+                            drift_version=json.loads(drift['json'])['table_version'] if drift else None)
+            old = selection()
+            fresh = d/'reordered.csv'
+            write(fresh, V1_HEADER, V1_ROWS[::-1])
+            fresh.replace(p)
+            self.assertEqual(app.Handler._export(handler, old), {'error': 409})
+            with self.assertRaises(app.HttpError):
+                state.retrack('cells', old)
+            old = selection()
+            write(d/'cells_drift.csv', 'frame_number,dx,dy,dz', ['1,.4,.5,.7'])
+            self.assertEqual(app.Handler._export(handler, old), {'error': 409})
+            old = selection()
+            write(d/'cells_track_motion.csv', 'track_number,motion_class,frames_moving,speed_while_moving,D',
+                  ['2,directed,1,.3,.001'])
+            write(d/'cells_motion_states.csv', 'frame_number,track_number,p_moving', ['1,2,.7'])
+            self.assertEqual(app.Handler._export(handler, old), {'error': 409})
+            current = selection()
+            result = app.Handler._export(handler, current)
+            mat = loadmat(result['mat'], squeeze_me=True)
+            self.assertEqual(mat['track_number'], 2)
+            meta = json.loads(mat['export_info_json'])
+            self.assertEqual(meta['localization_version'], current['localization_version'])
+            self.assertEqual(meta['drift_version'], current['drift_version'])
+
+    def test_track_export_rejects_invalid_rows_and_publishes_complete_pairs(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from scipy.io import loadmat
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            write(root/'cells.csv', V1_HEADER, V1_ROWS)
+            loc = app.load_localizations(root/'cells.csv')
+            out = root/'exports'
+            def export(rows, stamp='t'):
+                return app.write_export(loc, rows, out, 'cells', 'selected', timestamp=stamp)
+            for rows in ([.9], [None], [True], [np.inf], [np.nan], [[1]], '12'):
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    export(rows)
+            with patch('scipy.io.savemat', side_effect=OSError('full disk')), self.assertRaises(OSError):
+                export([0])
+            self.assertFalse(list(out.glob('t*')))
+            rename = Path.rename
+            def fail_csv(path, dest):
+                if path.parent.name == '.export-publishing' and path.suffix == '.csv':
+                    raise OSError('interrupted publish')
+                return rename(path, dest)
+            with patch.object(Path, 'rename', fail_csv), self.assertRaisesRegex(OSError, 'interrupted'):
+                export([0])
+            self.assertFalse(list(out.glob('t*')))
+            # Simulate a stopped process after a MAT moved, before its companion CSV moved.
+            pending = out/'.export-publishing'
+            pending.mkdir()
+            (out/'earlier.mat').write_bytes(b'finished MAT')
+            (pending/'earlier.csv').write_bytes(b'finished CSV')
+            with ThreadPoolExecutor(2) as pool:
+                attempts = [pool.submit(export, rows) for rows in ([0], [2])]
+            self.assertEqual(sum(f.exception() is None for f in attempts), 1)
+            self.assertTrue(any(isinstance(f.exception(), FileExistsError) for f in attempts))
+            self.assertFalse(pending.exists())
+            self.assertEqual((out/'earlier.csv').read_bytes(), b'finished CSV')
+            result = next(f.result() for f in attempts if not f.exception())
+            mat = loadmat(result['mat'], squeeze_me=True)
+            csv = app.load_localizations(Path(result['csv']))
+            self.assertEqual(mat['track_number'], csv['data']['track_number'][0])
+
+    def test_track_speed_units_follow_the_saved_fit_on_screen_and_in_exports(self):
+        from scipy.io import loadmat
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            write(root/'cells_localizations.csv', V1_HEADER, V1_ROWS)
+            write(root/'cells_track_motion.csv', 'track_number,motion_class,frames_moving,speed_while_moving,D',
+                  ['1,directed,2,2.5,0.125'])
+            write(root/'cells_motion_states.csv', 'frame_number,track_number,p_moving', ['1,1,0.8'])
+            (root/'run_info.json').write_text('{"frame_interval_ms":42}')
+            state = app.State(root, {})
+            handler = SimpleNamespace(st=state, _movie=lambda _: None, _json=lambda result: result)
+            cases = [
+                ({'time_unit': 's', 'frame_interval_ms': 6}, 'cells', 6, 'estimated exposure + 5 ms', 's', 1),
+                ({'time_unit': 's', 'frame_interval_ms': 6}, 'cells', 6, 'measured from timestamps', 's', 0),
+                ({'time_unit': 's', 'frame_interval_ms': 6}, 'other', 6, 'estimated exposure + 5 ms', 's', None),
+                ({'frame_interval_ms': 6}, 'cells', 10, 'estimated exposure + 5 ms', 's', None),
+                ({'time_unit': 'frame', 'frame_interval_ms': None}, 'cells', 6, 'estimated exposure + 5 ms', 'frame', None),
+                ({'time_unit': 's'}, 'cells', 6, 'estimated exposure + 5 ms', 's', None),
+                ({}, 'cells', 6, 'estimated exposure + 5 ms', None, None),
+            ]
+            for report, movie, dt, source, unit, estimated in cases:
+                with self.subTest(report=report, movie=movie, source=source, dt=dt):
+                    (root/'track_motion_summary.json').write_text(json.dumps({'cells': report}))
+                    (root/'camera_assumptions.json').write_text(json.dumps(dict(movie=movie, frame_interval_ms=dt,
+                                                                                timing_status=source)))
+                    loc = state.loc('cells')
+                    timing = json.loads(loc['json'])['motion_timing']
+                    self.assertEqual(timing, app.motion_info(state, 'cells')['timing'])
+                    self.assertEqual(timing['time_unit'], unit)
+                    self.assertEqual(timing['interval_source'], source if estimated is not None else None)
+                    exported = app.Handler._export(handler, dict(movie='cells', rows=[0]))
+                    mat = loadmat(exported['mat'], squeeze_me=True)
+                    csv = app.load_localizations(Path(exported['csv']))['data']
+                    self.assertEqual(json.loads(mat['export_info_json'])['motion_timing'], timing)
+                    suffix = {'s': 'UmPerSecond', 'frame': 'UmPerFrame', None: 'TimeUnitUnknown'}[unit]
+                    for table in (csv, mat):
+                        self.assertEqual(table['speedWhileMoving' + suffix], 2.5)
+                        self.assertEqual(table['dTrack' + suffix.replace('Um', 'Um2')], .125)
+                        self.assertEqual(table['speedWhileMoving'], 2.5)
+                        if report.get('frame_interval_ms') is not None:
+                            self.assertEqual(table['motionFrameIntervalMs'], 6)
+                            np.testing.assert_equal(np.asarray(table['motionFrameIntervalEstimated']).item(),
+                                                    estimated if estimated is not None else np.nan)
+                        else:
+                            self.assertNotIn('motionFrameIntervalMs', table)
+                        if movie == 'cells' and dt != timing['frame_interval_ms']:
+                            self.assertEqual(table['cameraFrameIntervalMs'], dt)
+                            self.assertEqual(table['cameraFrameIntervalEstimated'], 1)
+                        else:
+                            self.assertNotIn('cameraFrameIntervalMs', table)
+
+    def test_export_refinement_matches_active_tracking_and_units(self):
+        from types import SimpleNamespace
+        from scipy.io import loadmat
+
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            hdr = V1_HEADER + ",xCorrected,yCorrected,refDx,refDy,refDz,motionClass,trackLength"
+            write(d / "cells.csv", hdr, [V1_ROWS[0] + ",12,32,0.25,-0.5,0.125,1,1",
+                                         "100,110,105,200,201,200.5,90,-2.0,2,2,NaN,205,NaN,NaN,NaN,0,1"])
+            write(d / "drift.csv", "frame_number,dx,dy,dz,dzRaw", ["1,1,2,0.75,0.75", "2,1,2,0.75,0.75"])
+            loc, drift = app.load_localizations(d / "cells.csv"), app.load_drift(d / "drift.csv")
+            rt = {"track_number": np.array([7, 7]), "short": np.zeros(2), "summary": {}}
+            (d/'run_info.json').write_text(json.dumps({'pixel_size_um': .63, 'movies': {'cells': {'pixel_size_um': .2}}}))
+            state = SimpleNamespace(results=d, pixel_size_um=0.63, loc=lambda _: loc, drift=lambda _: drift,
+                                    current_retrack=lambda movie, retrack_id, table: rt)
+            handler = SimpleNamespace(st=state, _movie=lambda _: None, _json=lambda result: result,
+                                      _err=lambda code, message: code)
+            settings = dict(corr=True, xy=True, z=True, refined=True)
+            self.assertEqual(app.Handler._export(handler, dict(movie='cells', rows=[0], pixel_size_um=.63)), 409)
+            for tracking in ("pipeline", "retrack"):
+                selected = {"rows": [1, 0]} if tracking == "pipeline" else {"tracks": [7]}
+                exported = app.Handler._export(handler, dict(movie="cells", coordinates=settings, **selected,
+                                                              tracking=tracking, label=tracking))
+                table = app.load_localizations(Path(exported["csv"]))["data"]
+                mat = loadmat(exported["mat"], squeeze_me=True)
+                self.assertEqual(mat['pixel_size_um'], .2)
+                first = [2.25, 5.9, 0.875] if tracking == "pipeline" else [2.2, 6.0, 0.75]
+                for out in (table, mat):
+                    np.testing.assert_allclose([out[k] for k in ("xAnalysis", "yAnalysis", "zAnalysis")],
+                                               np.array([first, [20.8, 40.6, -2.75]]).T)
+                    np.testing.assert_allclose(out["xStabilized"], [11, 104])
+                    np.testing.assert_allclose(out["yStabilized"], [30, 203])
+                    if tracking == "retrack":
+                        np.testing.assert_array_equal(out["track_number"], [7, 7])
+                        np.testing.assert_array_equal(out["trackLength"], [2, 2])
+                        np.testing.assert_array_equal(out["pipelineTrackNumber"], [1, 2])
+                        self.assertTrue(app.MOTION_COLUMNS.isdisjoint(out))
+                    else:
+                        np.testing.assert_array_equal(out["motionClass"], [1, 0])
+                        np.testing.assert_array_equal(out["trackLength"], [1, 1])
+                label = json.loads(mat["export_info_json"])["coordinates"]
+                self.assertEqual(label, "lateral-corrected · XY + Z stabilized" +
+                                 (" · refined" if tracking == "pipeline" else ""))
+            np.testing.assert_array_equal(loc["data"]["zMicrons"], [1.5, -2.0])
+            self.assertNotIn("xStabilized", loc["data"])
+            del loc["data"]["refDz"]
+            legacy = app.analysis_columns(loc, settings, drift, 0.2)
+            self.assertNotIn("refined", legacy["mode"])
+            np.testing.assert_allclose(legacy["xAnalysis"], [2.2, 20.8])
+
     def test_export_csv_and_mat(self):
         import scipy.io
         with tempfile.TemporaryDirectory() as t:
@@ -156,6 +567,40 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.write_field_export({**body, "ux": body["ux"][:1]}, Path(t), timestamp="u")
 
+    def test_field_support_missing_frames_and_rejected_partial_exports(self):
+        import csv
+        import scipy.io
+        from unittest.mock import patch
+
+        body = dict(movie="beads", frames=[2, 7], xs=[1., 3.], ys=[5.], z0=[[0., 1.]],
+                    info={"support_threshold": .35}, kernel_density=[[[.35, .34]], [[None, None]]])
+        for key in app.FIELD_VARS:
+            body[key] = [[[1.123456789123, 2.]], [[None, None]]]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with patch.object(app, "_write_vtk_frame", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    app.write_field_export(body, out, timestamp="partial")
+            self.assertEqual(list(out.iterdir()), [])
+            res = app.write_field_export(body, out, timestamp="complete")
+            mat = scipy.io.loadmat(res["mat"])
+            np.testing.assert_array_equal(mat["supported"], [[[1, 0]], [[0, 0]]])
+            np.testing.assert_allclose(mat["kernel_density"], np.asarray(body["kernel_density"], float), equal_nan=True)
+            with open(res["csv"], newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual([int(r["supported"]) for r in rows], [1, 0, 0, 0])
+            self.assertEqual(float(rows[0]["ux_um"]), body["ux"][0][0][0])
+            vtk = (Path(res["vtk_dir"])/"plane_0007.vtk").read_text()
+            self.assertIn("POINTS 2 float\n1 5 0\n3 5 1\n", vtk)
+            self.assertIn("vtkGhostType 1 2 unsigned_char\n2 2\n", vtk)
+            with self.assertRaises(FileExistsError):
+                app.write_field_export(body, out, timestamp="complete")
+            for bad in ({"frames": [2, 2]}, {"frames": [2, 3.5]}, {"xs": [[1, 3]]},
+                        {"info": {}}, {"kernel_density": [[[-1, 1]], [[0, 0]]]}):
+                with self.assertRaises(ValueError):
+                    app.write_field_export({**body, **bad}, out, timestamp="bad")
+            self.assertFalse(list(out.glob("bad*")))
+
     def test_animation_gif_and_video(self):
         import base64
         from PIL import Image
@@ -165,7 +610,8 @@ class ExportTests(unittest.TestCase):
             frames.append("data:image/png;base64," + base64.b64encode(b.getvalue()).decode())
         with tempfile.TemporaryDirectory() as t:
             res = app.write_animation({"movie": "m", "kind": "gif", "fps": 5, "frames": frames}, Path(t), timestamp="t")
-            self.assertEqual(Image.open(res["path"]).n_frames, 3)
+            with Image.open(res["path"]) as animation:
+                self.assertEqual(animation.n_frames, 3)
             vid = app.write_animation({"movie": "m", "kind": "mp4", "data": "data:video/mp4;base64," + base64.b64encode(b"abc").decode()},
                                       Path(t), timestamp="v")
             self.assertEqual(Path(vid["path"]).read_bytes(), b"abc")
@@ -174,6 +620,57 @@ class ExportTests(unittest.TestCase):
 
 
 class UserSettingsTests(unittest.TestCase):
+    def test_windows_utf8_settings_and_suggested_documents_folder(self):
+        from unittest.mock import patch
+        import user_settings as us
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({"results_dir": tmp}), encoding="utf-8-sig")
+            with patch.dict(os.environ, DHTRACKER_SETTINGS=str(path)):
+                self.assertEqual(us.save(data_dir=tmp), {"data_dir": tmp, "results_dir": tmp})
+            with patch.object(us, "documents_dir", return_value=Path(tmp)):
+                self.assertEqual(us.default_results_dir(), Path(tmp) / "DH-Tracker results")
+
+    def test_concurrent_changes_preserve_both_folders(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+        from unittest.mock import patch
+        import user_settings as us
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DHTRACKER_SETTINGS": str(Path(tmp)/"prefs.json")}):
+            start = threading.Barrier(2)
+            read_settings = us.load
+
+            def slow_read():
+                settings = read_settings()
+                time.sleep(0.03)
+                return settings
+
+            def save_folder(key):
+                start.wait(timeout=5)
+                us.save(**{key: Path(tmp)/key})
+
+            with patch.object(us, "load", slow_read), ThreadPoolExecutor(2) as pool:
+                list(pool.map(save_folder, ("data_dir", "results_dir")))
+            self.assertEqual(us.load(), {key: str(Path(tmp)/key) for key in ("data_dir", "results_dir")})
+
+    def test_cancelled_or_unavailable_dialog_preserves_selected_folders(self):
+        from unittest.mock import patch
+        import user_settings as us
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DHTRACKER_SETTINGS": str(Path(tmp)/"prefs.json")}):
+            expected = us.save(data_dir=tmp, results_dir=Path(tmp)/"mine")
+            with patch.object(us, "ask_folder", return_value=None):
+                self.assertEqual(us.choose(force=True), expected)
+            try:
+                import tkinter
+            except ImportError:
+                self.assertIsNone(us.ask_folder("Choose", None))
+            else:
+                with patch.object(tkinter, "Tk", side_effect=tkinter.TclError("no display")):
+                    self.assertIsNone(us.ask_folder("Choose", None))
+
     def test_folders_are_remembered(self):
         import user_settings as us
         with tempfile.TemporaryDirectory() as t:
@@ -261,6 +758,12 @@ class CoordinateAndTrackingTests(unittest.TestCase):
             xyonly = app.analysis_columns(loc, {"corr": False, "xy": True, "z": False}, dr)
             np.testing.assert_allclose(xyonly["zAnalysis"], loc["data"]["zMicrons"], equal_nan=True)
             self.assertEqual(xyonly["mode"], "raw · XY stabilized")
+            loc["data"].update(refDx=np.array([np.nan, 2, np.nan]), refDy=np.array([1, np.nan, 0]),
+                               refDz=np.array([-1, np.nan, 0]))
+            refined = app.analysis_columns(loc, {"refined": True}, None)
+            np.testing.assert_allclose(refined["xAnalysis"], loc["data"]["xMean"] + [0, 2, 0])
+            np.testing.assert_allclose(refined["yAnalysis"], loc["data"]["yMean"] + [1, 0, 0])
+            np.testing.assert_allclose(refined["zAnalysis"], loc["data"]["zMicrons"] + [-1, 0, 0], equal_nan=True)
             loc1 = app.load_localizations(d / "m_localizations.csv")
             del loc1["data"]["xCorrected"]
             self.assertEqual(app.analysis_columns(loc1, "corrected", None)["mode"], "raw")
@@ -302,15 +805,54 @@ class CoordinateAndTrackingTests(unittest.TestCase):
                 "angleDegrees": np.zeros(n), "x1": np.array(xs) - 8., "x2": np.array(xs) + 8.,
                 "y1": np.array(ys, float), "y2": np.array(ys, float)}
         for method in ("lap", "kalman", "nearest"):
-            r = W.run(cols, {"method": method, "min_track_length": 3})
+            r = W.run(cols, {"method": method, "min_track_length": 3}, nframes=5)
             ids = r["track_number"]
             self.assertEqual(len(set(ids[:-1])), 2, method)
             self.assertTrue(r["short"][-1] and not r["short"][:-1].any(), method)
             self.assertEqual(r["summary"]["n_tracks"], 2)
             self.assertEqual(r["summary"]["n_full_length"], 2)
+        self.assertEqual(W.run(cols, {}, nframes=8)["summary"]["n_full_length"], 0)
+        self.assertIsNone(W.run(cols, {})["summary"]["n_full_length"])
+
+    def test_retracking_uses_saved_depths_settings_and_movie_length(self):
+        import retrack_worker as worker
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = {'min_track_length': 1, 'link_z_um': 3., 'axial_scale': 2., 'angle_cost_deg': 900.,
+                        'bead_model_fit': False}  # optical option found in older archived runs
+            (root/'run_info.json').write_text(json.dumps({'movies': {'test': {'shape': [4, 100, 100],
+                                                                            'settings': settings}}, 'z_convention': 'up'}))
+            header = V1_HEADER+',zPrecisionUm'
+            write(root/'test_localizations.csv', header, [
+                f'40,60,50,50,50,50,0,{z},{f},1,0.25' for f, z in [(1, 0), (2, 4), (3, 50)]])
+            state = app.State(root, {})
+            with patch.object(state, '_run_worker',
+                              side_effect=lambda fn, *args, **kw: getattr(worker, fn)(*args)):
+                self.assertEqual(state.tracking_defaults('test')['min_track_length'], 1)
+                result = state.retrack('test', {})
+            np.testing.assert_array_equal(result['track_number'], [1, 1, 2])
+            self.assertEqual(result['summary']['n_full_length'], 0)
+            self.assertEqual(result['summary']['depth_gate']['export_axial_scale'], 2.)
 
 
 class RenderTests(unittest.TestCase):
+    def test_previews_preserve_the_full_pixel_extent_at_every_bin_size(self):
+        from PIL import Image
+        def weights(length, count):
+            edges = np.linspace(0, length, count + 1)
+            pixels = np.arange(length)
+            overlap = np.minimum(edges[1:, None], pixels + 1) - np.maximum(edges[:-1, None], pixels)
+            return np.maximum(0, overlap) / (length / count)
+        for shape in [(7, 11), (8, 9), (9, 8), (2, 3), (1, 1), (4, 8)]:
+            image = np.random.default_rng(72).random(shape, dtype=np.float32)
+            for factor in (1, 2, 4, 8):
+                with self.subTest(shape=shape, factor=factor):
+                    target = [(n + factor - 1) // factor for n in shape]
+                    expected = weights(shape[0], target[0]) @ image @ weights(shape[1], target[1]).T
+                    preview = np.asarray(Image.open(io.BytesIO(app.render_frame(image, 0, 1, 1, factor, fmt='png'))))
+                    np.testing.assert_array_equal(preview, (255 * expected + .5).astype(np.uint8))
+
     def test_render_and_shift(self):
         from PIL import Image
         f = np.full((64, 64), 100, np.uint16)
@@ -399,6 +941,60 @@ class BrowseTests(unittest.TestCase):
 
 
 class FilePreviewTests(unittest.TestCase):
+    def test_first_series_and_replacement_reach_previews_and_movie_frames(self):
+        import tifffile
+        from PIL import Image
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'movie.tif'
+            preview = app.FilePreviews()
+            movie = app.Movie('movie', path)
+            handler = SimpleNamespace(st=SimpleNamespace(frame_cache=app.LRU(3)), _send=Mock(), _err=Mock())
+            q = {'vmin': 0, 'vmax': 255}
+            def save(value):
+                with tifffile.TiffWriter(path) as tif:
+                    tif.write(np.full((4, 1, 12, 14), value, np.uint16), metadata={'axes': 'TCYX'},
+                              compression='deflate', photometric='minisblack')
+                    tif.write(np.full((2, 12, 14), 127, np.uint16), compression='deflate', photometric='minisblack')
+            def brightness(jpeg):
+                return np.asarray(Image.open(io.BytesIO(jpeg))).mean()
+            try:
+                save(0)
+                old_time = path.stat().st_mtime_ns
+                old = movie.info()['source_version']
+                self.assertEqual(preview.info(str(path))['frames'], 4)
+                self.assertEqual(app.fallback_inspect(path)['frames'], 4)
+                self.assertEqual(brightness(preview.frame(str(path), q)), 0)
+                app.Handler._frame(handler, movie, 0, q)
+                self.assertEqual(brightness(handler._send.call_args.args[1]), 0)
+                save(240)
+                os.utime(path, ns=(old_time, old_time+2_000_000_000))
+                self.assertNotEqual(movie.info()['source_version'], old)
+                self.assertEqual(movie.info()['stats']['max'], 240)
+                self.assertEqual(brightness(preview.frame(str(path), q)), 240)
+                app.Handler._frame(handler, movie, 0, q)
+                self.assertEqual(brightness(handler._send.call_args.args[1]), 240)
+                app.Handler._frame(handler, movie, 0, {**q, 'version': old})
+                self.assertEqual(handler._err.call_args.args[0], 409)
+            finally:
+                preview.clear()
+                del movie
+
+    def test_single_plane_preview(self):
+        import tifffile
+        image = np.arange(48, dtype=np.uint16).reshape(6, 8)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'single.tif'
+            tifffile.imwrite(path, image)
+            movie = app.Movie('single', path)
+            info = movie.info()
+            self.assertEqual((info['frames'], info['height'], info['width']), (1, 6, 8))
+            self.assertEqual(info['stats']['max'], 47)
+            np.testing.assert_array_equal(movie.frame(0), image)
+            del movie
+
     def test_info_and_frames(self):
         import tifffile
         from PIL import Image
@@ -449,7 +1045,8 @@ class RunsTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
         self.runs = self.base / "runs"
-        self.saved = (app.PIPELINE_DIR, app.RUNS_DIR, app.STATE, app.PIXEL_SIZE_UM)
+        self.saved = (app.PIPELINE_DIR, app.RUNS_DIR, app.STATE, app.PIXEL_SIZE_UM, app.OTHER_STATES)
+        app.OTHER_STATES = {}
         app.PIPELINE_DIR, app.RUNS_DIR = self.base, self.runs
         make_run(self.runs / "old", movies=("a",), mtime=1_000_000)
         make_run(self.runs / "new", movies=("b", "c"), pixel=0.325, mtime=2_000_000, status="done")
@@ -459,12 +1056,33 @@ class RunsTests(unittest.TestCase):
         (self.base / "other").mkdir()
 
     def tearDown(self):
-        app.PIPELINE_DIR, app.RUNS_DIR, app.STATE, app.PIXEL_SIZE_UM = self.saved
+        app.PIPELINE_DIR, app.RUNS_DIR, app.STATE, app.PIXEL_SIZE_UM, app.OTHER_STATES = self.saved
         self.tmp.cleanup()
+
+    def test_invalid_archive_does_not_hide_other_runs_or_open_orphan_tables(self):
+        damaged = self.runs/'damaged'
+        damaged.mkdir()
+        write(damaged/'orphan_localizations.csv', V1_HEADER, V1_ROWS)
+        for invalid in ([3], {'movies': 1}, {'movies': {'bead': 7}},
+                        {'movies': ['bead', None]}, {'movies': ['day/bead']},
+                        {'movies': ['orphan'], 'pixel_size_um': 'nan'}):
+            with self.subTest(invalid=invalid):
+                (damaged/'run_info.json').write_text(json.dumps(invalid))
+                records = app.list_runs(self.base, self.runs)
+                entry = next(r for r in records if r['path'] == str(damaged))
+                self.assertEqual(entry['state'], 'invalid')
+                self.assertFalse(entry['complete'])
+                self.assertEqual(entry['movies'], [])
+                self.assertTrue(entry['metadata_error'])
+                self.assertEqual(app.newest_complete_run(self.runs), self.runs/'new')
+                self.assertEqual(app.run_movies(damaged)[0], {})
+        (damaged/'run_info.json').write_text(json.dumps({'movies': ['orphan'], 'pixel_size_um': '0.63'}))
+        self.assertEqual(app.run_movies(damaged), ({'orphan': damaged/'orphan.tif'}, .63))
 
     def test_list_runs(self):
         runs = app.list_runs(self.base, self.runs)
-        self.assertEqual([r["id"] for r in runs], ["runs/failed", "runs/new", "results_legacy", "runs/old"])
+        self.assertEqual([r["id"] for r in runs], [str((self.runs/"failed").resolve()), str((self.runs/"new").resolve()),
+                                                  "results_legacy", str((self.runs/"old").resolve())])
         new = runs[1]
         self.assertEqual(new["movies"], ["b", "c"])
         self.assertEqual(new["pixel_size_um"], 0.325)
@@ -476,9 +1094,63 @@ class RunsTests(unittest.TestCase):
         # newest complete, non-failed run wins for --results auto
         self.assertEqual(app.newest_complete_run(self.runs).name, "new")
         self.assertEqual(app.resolve_results("auto", self.runs).name, "new")
+        (self.runs/'new'/app.COORDINATE_PENDING).mkdir()
+        self.assertEqual(app.resolve_results("auto", self.runs).name, "old")
+
+    def test_unfinished_movie_hides_stale_rows_and_skips_automatic_selection(self):
+        folder = self.runs / "new"
+        path = folder / "run_info.json"
+        info = json.loads(path.read_text())
+        state = app.State(folder, {})
+        self.assertEqual(state.loc("b")["n"], 3)
+
+        info["movies"]["b"]["localization_state"] = "pending"
+        path.write_text(json.dumps(info))
+        self.assertFalse(app.run_entry("runs/new", folder)["complete"])
+        self.assertEqual(app.newest_complete_run(self.runs).name, "old")
+        with self.assertRaises(app.HttpError) as rejected:
+            state.loc("b")
+        self.assertEqual(rejected.exception.code, 409)
+        self.assertEqual(state.loc("c")["n"], 3)
+        info["movies"]["b"]["localization_state"] = "complete"
+        path.write_text(json.dumps(info))
+        self.assertEqual(app.newest_complete_run(self.runs).name, "new")
+        self.assertEqual(state.loc("b")["n"], 3)
+
+    def test_auto_selection_finds_archived_csv_only_runs(self):
+        folder = self.runs / "old CSV archive"
+        folder.mkdir()
+        write(folder / "beads_localizations.csv", V1_HEADER, V1_ROWS)
+        self.assertEqual(app.newest_complete_run(self.runs), folder)
+        listed = app.list_runs(self.base, self.base)
+        self.assertEqual(sum(run["label"] == "results_legacy" for run in listed), 1)
+
+    def test_reused_calibration_only_folder_and_orphan_csv_are_not_completed_movies(self):
+        from result_io import write_json_atomic
+        import track_analysis
+        folder = self.runs / "new"
+        path = folder / "run_info.json"
+        state = app.select_results(folder)
+        info = json.loads(path.read_text())
+        info["movies"] = {}
+        write_json_atomic(path, info)
+        self.assertEqual(app.run_movies(folder)[0], {})
+        self.assertIsNone(state.loc("b"))
+        self.assertEqual(app.state_for("runs/new").movies, {})
+        self.assertFalse(app.run_entry("runs/new", folder)["complete"])
+        self.assertEqual(app.newest_complete_run(self.runs).name, "old")
+        info["movies"] = {"replacement": {"name": "replacement", "localization_state": "complete"}}
+        write_json_atomic(path, info)
+        write(folder/"replacement_payload.csv", V1_HEADER, V1_ROWS)
+        self.assertIsNone(app.find_localization_file(folder, "replacement"))
+        self.assertFalse(app.run_entry("runs/new", folder)["complete"])
+        with self.assertRaisesRegex(ValueError, "absent from the current run"):
+            track_analysis.analyse(folder, movie="b")
+        with self.assertRaisesRegex(ValueError, "absent from the current run"):
+            track_analysis._save_movie_summary(folder, "b", {})
 
     def test_run_ids(self):
-        self.assertEqual(app.run_id_for(self.runs / "new"), "runs/new")
+        self.assertEqual(app.run_id_for(self.runs / "new"), str((self.runs/"new").resolve()))
         self.assertEqual(app.run_id_for(self.base / "results_legacy"), "results_legacy")
         self.assertEqual(app.resolve_run_id("runs/new"), self.runs / "new")
         self.assertEqual(app.resolve_run_id("results_legacy"), self.base / "results_legacy")
@@ -486,24 +1158,102 @@ class RunsTests(unittest.TestCase):
             with self.assertRaises(app.HttpError, msg=bad):
                 app.resolve_run_id(bad)
 
-    def test_select_switches_state(self):
+    def test_switch_results_folder_keeps_same_named_experiments_distinct(self):
+        from unittest.mock import patch
+        first = self.runs / "new"
+        second_root = self.base / "second results"
+        second = second_root / "new"
+        make_run(second, movies=("beads",), pixel=0.63)
+        settings = self.base / "settings.json"
+        app.STATE = None
+        with (patch.object(app, "PREVIOUS_RUN_ROOTS", frozenset()),
+              patch.object(app, "JOBS", app.JobManager(self.runs)),
+              patch.dict(os.environ, DHTRACKER_SETTINGS=str(settings)),
+              patch.object(app.user_settings, "ask_folder", return_value=second_root)):
+            old_tab = app.select_results(first)
+            self.assertTrue(app.choose_folder("results")["changed"])
+            self.assertEqual(app.user_settings.results_dir(), second_root)
+            new_tab = app.select_results(app.resolve_run_id("runs/new"))
+            self.assertNotEqual(new_tab.run_id, old_tab.run_id)
+            self.assertEqual(new_tab.results, second)
+            self.assertEqual((list(new_tab.movies), new_tab.pixel_size_um), (["beads"], 0.63))
+            app.OTHER_STATES.clear()
+            previous = app.state_for(old_tab.run_id)
+            self.assertEqual((list(previous.movies), previous.pixel_size_um), (["b", "c"], 0.325))
+            self.assertEqual(app.state_for("runs/new").results, second)
+            with self.assertRaises(app.HttpError):
+                app.resolve_run_id(str(self.base / "other"))
+
+    def test_folder_choice_does_not_move_a_job_started_during_dialog(self):
+        from unittest.mock import patch
+        settings = self.base / "settings.json"
+        with (patch.object(app, "JOBS", app.JobManager(self.runs)),
+              patch.object(app.JOBS, "running", side_effect=[None, object()]),
+              patch.dict(os.environ, DHTRACKER_SETTINGS=str(settings)),
+              patch.object(app.user_settings, "ask_folder", return_value=self.base / "other")):
+            with self.assertRaises(app.HttpError) as busy:
+                app.choose_folder("results")
+            self.assertEqual(busy.exception.code, 409)
+            self.assertEqual(app.JOBS.runs_dir, self.runs)
+            self.assertFalse(settings.exists())
+
+    def test_select_keeps_inflight_requests_bound_to_their_run(self):
         app.STATE = None
         st = app.select_results(self.runs / "old")
         self.assertEqual(list(st.movies), ["a"])
-        self.assertEqual(st.run_id, "runs/old")
+        self.assertEqual(st.run_id, str((self.runs/"old").resolve()))
         self.assertAlmostEqual(app.PIXEL_SIZE_UM, 0.63)
         self.assertIsNotNone(st.loc("a"))
-        st.retracks["a"] = {"x": 1}
         st.frame_cache.put("k", b"x")
-        app.select_results(self.runs / "new")
-        self.assertIs(app.STATE, st)                       # same object, new contents
-        self.assertEqual(list(st.movies), ["b", "c"])
+        selected = app.select_results(self.runs / "new")
+        self.assertIs(app.STATE, selected)
+        self.assertIs(app.state_for("runs/old"), st)
+        self.assertEqual(list(selected.movies), ["b", "c"])
         self.assertAlmostEqual(app.PIXEL_SIZE_UM, 0.325)
-        self.assertEqual(st.retracks, {})
-        self.assertIsNone(st.frame_cache.get("k"))
-        self.assertEqual(st._loc_cache, {})
-        self.assertIsNone(st.loc("a"))
-        self.assertEqual(st.loc("b")["n"], 3)
+        self.assertEqual(st.frame_cache.get("k"), b"x")
+        self.assertIsNone(selected.frame_cache.get("k"))
+        self.assertEqual(st.results, self.runs / "old")
+        self.assertAlmostEqual(st.pixel_size_um, 0.63)
+        self.assertEqual(st.loc("a")["n"], 3)
+        self.assertIsNone(selected.loc("a"))
+        self.assertEqual(selected.loc("b")["n"], 3)
+        self.assertIs(app.select_results(self.runs / "old"), st)
+        # A changed pixel calibration applies to the next selection, even for an already cached run.
+        make_run(self.runs / "new", movies=("b",), pixel=0.4)
+        refreshed = app.select_results(self.runs / "new")
+        self.assertEqual(list(refreshed.movies), ["b"])
+        self.assertAlmostEqual(refreshed.pixel_size_um, 0.4)
+        self.assertAlmostEqual(selected.pixel_size_um, 0.325)
+
+    def test_each_tab_exports_and_resets_its_own_retracking(self):
+        import datetime
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        state = app.State(self.runs / "old", {})
+        handler = SimpleNamespace(st=state, _movie=lambda _: None, _json=lambda res: res,
+                                  _err=lambda code, message: code)
+        def result(ids):
+            return {"track_number": np.asarray(ids), "short": np.zeros(3), "summary": {}}
+        with patch.object(state, "_run_worker", side_effect=[result([1, 1, 2]), result([1, 2, 3])]):
+            for key in ("tab-a", "tab-b"):
+                app.Handler._retrack(handler, "a", {"retrack_id": key})
+        def export(key):
+            return app.Handler._export(handler, {"movie": "a", "tracking": "retrack", "retrack_id": key,
+                                                 "tracks": [1], "label": "selected"})
+        now = datetime.datetime(2026, 12, 1)
+        with patch.object(app._dt, "datetime") as timer:
+            timer.now.return_value = now
+            first, second = export("tab-a"), export("tab-b")
+        self.assertEqual((first["rows"], second["rows"]), (2, 1))
+        self.assertNotEqual(first["stem"], second["stem"])
+        self.assertEqual(app.load_localizations(Path(first["csv"]))["n"], 2)
+        app.Handler._retrack(handler, "a", {"method": "reset", "retrack_id": "tab-b"})
+        self.assertEqual(export("tab-b"), 409)
+        self.assertEqual(export("tab-a")["rows"], 2)
+        path = self.runs / "old" / "a_localizations.csv"
+        os.utime(path, (2_000_001, 2_000_001))
+        self.assertEqual(export("tab-a"), 409)
 
     def test_old_z_convention_is_flipped_on_loading(self):
         app.STATE = None
@@ -521,7 +1271,7 @@ class RunsTests(unittest.TestCase):
         import urllib.request
         app.STATE = None
         app.select_results(self.runs / "old")
-        srv = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        srv = app.ExplorerServer(("127.0.0.1", 0), app.Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
 
@@ -534,9 +1284,13 @@ class RunsTests(unittest.TestCase):
             except urllib.error.HTTPError as e:
                 return e.code, json.loads(e.read())
         try:
+            with self.assertRaises(OSError), app.ExplorerServer(srv.server_address, app.Handler):
+                pass
+            self.assertEqual(call("/api/instance"), (200, {"install_dir": str(app.REPO)}))
+            self.assertEqual(call("/api/instance", headers={"Origin": "https://other.example"})[0], 403)
             code, r = call("/api/runs")
             self.assertEqual(code, 200)
-            self.assertEqual(r["active"], "runs/old")
+            self.assertEqual(r["active"], str((self.runs/"old").resolve()))
             self.assertIn("results_legacy", [x["id"] for x in r["runs"]])
             code, r = call("/api/runs/select", {"id": "results_legacy"})
             self.assertEqual((code, r["run"], r["movies"]), (200, "results_legacy", ["cells"]))
@@ -547,9 +1301,26 @@ class RunsTests(unittest.TestCase):
             self.assertEqual(call("/api/runs/select", {"id": "../etc"})[0], 404)
             # a page names its own run: served side by side, the default run is untouched
             code, r = call("/api/movies?run=runs%2Fold")
-            self.assertEqual((code, r["run"]), (200, "runs/old"))
+            self.assertEqual((code, r["run"]), (200, str((self.runs/"old").resolve())))
             self.assertEqual(call("/api/runs")[1]["active"], "results_legacy")
             self.assertEqual(call("/api/movies?run=results_legacy")[1]["movies"][0]["name"], "cells")
+            # A disconnected TIFF leaves the saved tracks, calibration, and exports usable.
+            code, archived = call("/api/movie/cells/info?run=results_legacy")
+            self.assertEqual((code, archived["image_available"], archived["pixel_size_um"]), (200, False, 0.5))
+            self.assertEqual((archived["frames"], archived["width"], archived["height"]), (2, 111, 202))
+            self.assertEqual(archived["extent_source"], "extent of saved detections")
+            self.assertEqual(call("/api/movie/cells/frame/0?run=results_legacy")[0], 404)
+            legacy = self.base / "results_legacy" / "run_info.json"
+            saved_info = json.loads(legacy.read_text())
+            saved_info["movies"]["cells"].update(shape=[9, 1, 320, 240], pixel_size_um=0.4)
+            legacy.write_text(json.dumps(saved_info))
+            code, recorded = call("/api/movie/cells/info?run=results_legacy")
+            self.assertEqual((code, recorded["frames"], recorded["height"], recorded["width"]), (200, 9, 320, 240))
+            self.assertEqual(recorded["extent_source"], "recorded movie shape")
+            code, exported = call("/api/export?run=results_legacy", {"movie": "cells", "tracks": [1]})
+            self.assertEqual((code, exported["rows"]), (200, 2))
+            from scipy.io import loadmat
+            self.assertEqual(loadmat(exported["mat"], squeeze_me=True)["pixel_size_um"], 0.4)
             self.assertEqual(call("/api/movies?run=..%2Fetc")[0], 404)
             self.assertEqual(call("/api/movies?run=runs%2Ffailed")[0], 409)
             code, r = call("/api/browse?path=" + urllib.request.quote(str(self.base)))
@@ -597,6 +1368,7 @@ ap.add_argument("--calibration"); ap.add_argument("--movie", action="append"); a
 ap.add_argument("--status-file"); ap.add_argument("--pixel-size", type=float); ap.add_argument("--z-step", type=float)
 ap.add_argument("--z-range", type=float); ap.add_argument("--name"); ap.add_argument("--no-matlab", action="store_true")
 ap.add_argument("--calibration-planes"); ap.add_argument("--min-snr", type=float)
+ap.add_argument("--movie-timing")
 a = ap.parse_args()
 def status(state, stage, p, err=None):
     tmp = a.status_file + ".tmp"
@@ -663,7 +1435,7 @@ class JobTests(unittest.TestCase):
         out = Path(r["output"])
         self.assertEqual(out.parent, self.d / "runs")
         self.assertTrue(out.name.startswith("movie_"), out.name)       # default name from the movie stem
-        self.assertEqual(r["run_id"], "runs/" + out.name)
+        self.assertEqual(r["run_id"], str(out.resolve()))
         st = self.wait(r["job_id"])
         self.assertEqual(st["state"], "done")
         self.assertEqual(st["progress"], 1.0)
@@ -679,7 +1451,7 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("--min-snr", log)
         # a second run with the same name gets its own folder; two movies -> repeated --movie
         (self.d / "movie2.tif").write_bytes(b"\0")
-        body = dict(self.body, name=out.name, z_range_um=5, calibration_planes=[40, 200], min_snr=3.5,
+        body = dict(self.body, name=out.name, z_range_um=5, calibration_planes=[40, 200], min_snr=3.5, movie_timing='lyndsey',
                     movies=self.body["movies"] + [str(self.d / "movie2.tif")])
         r2 = self.jm.start(body)
         self.assertEqual(Path(r2["output"]).name, out.name + "_2")
@@ -688,6 +1460,9 @@ class JobTests(unittest.TestCase):
         self.assertIn("--z-range 5.0", log2)
         self.assertIn("--calibration-planes 40:200", log2)
         self.assertIn("--min-snr 3.5", log2)
+        self.assertIn("--movie-timing lyndsey", log2)
+        with self.assertRaisesRegex(ValueError, 'per-movie timing or a shared'):
+            self.jm.validate(dict(body, frame_interval_ms=10))
         self.assertEqual(log2.splitlines()[0].count("--movie "), 2)
 
     def test_one_job_at_a_time_and_cancel(self):
@@ -730,6 +1505,33 @@ class JobTests(unittest.TestCase):
         saved = json.loads((out / "status.json").read_text())
         self.assertEqual(saved["state"], "error")
         self.assertIn("interrupted", saved["message"])
+
+    def test_adopted_job_requires_its_own_creation_time_to_cancel(self):
+        from unittest.mock import patch
+        job = app.Job("prior", [], self.d, "old", "old")
+        job.pid = 12345
+        self.jm.jobs[job.id] = job
+        job.job_path.write_text("{}")
+        job.status_path.write_text('{"state":"running"}')
+        with patch.object(app, "process_start_time", return_value=100.75), patch.object(app, "kill_pid_tree") as kill:
+            for old_stamp in (0.0, None):
+                job.pid_started = old_stamp
+                self.assertTrue(job.alive)
+                self.assertFalse(self.jm.status(job.id)["can_cancel"])
+                with self.assertRaises(app.HttpError) as conflict:
+                    self.jm.cancel(job.id)
+                self.assertEqual(conflict.exception.code, 409)
+                self.assertFalse(job.cancelled)
+            job.pid_started = 100.5  # a different process, even within the same second
+            self.assertFalse(job.alive)
+            self.assertEqual(self.jm.cancel(job.id)["state"], "error")
+            kill.assert_not_called()
+
+    def test_late_cancel_preserves_a_finished_analysis(self):
+        result = self.jm.start(dict(self.body, name="already_done"))
+        self.assertEqual(self.wait(result["job_id"])["state"], "done")
+        self.assertEqual(self.jm.cancel(result["job_id"])["state"], "done")
+        self.assertFalse(self.jm.get(result["job_id"]).cancelled)
 
     def test_crash_reports_error_with_log(self):
         r = self.jm.start(dict(self.body, name="crash_run"))

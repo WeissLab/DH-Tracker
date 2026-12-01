@@ -7,7 +7,7 @@ const POLL_MS = 2000;
 const pollDelay = () => POLL_MS * (0.8 + 0.4 * Math.random());
 let api, post, openRun, refreshRuns;
 
-const form = { movies: [], calInfo: null, calCheck: null, objTouched: false, nameTouched: false, zTouched: false };
+const form = { movies: [], calPath: '', calInfo: null, calCheck: null, objTouched: false, nameTouched: false, zTouched: false };
 let job = null;          // {id, run_id, name, state, acknowledged}
 let pollTimer = null;
 let lastLog = '';
@@ -44,7 +44,7 @@ const store = {
 };
 
 // ------------------------------------------------------------------ file browser
-const fb = { cwd: null, parent: null, dirs: [], files: [], sel: new Set(), anchor: null, multi: false, resolve: null };
+const fb = { cwd: null, parent: null, dirs: [], files: [], sel: new Set(), anchor: null, multi: false, camera: false, request: 0, resolve: null };
 
 function joinPath(dir, name) {
   if (dir === 'drives') return name;
@@ -52,25 +52,32 @@ function joinPath(dir, name) {
   return dir.replace(/[\\/]+$/, '') + sep + name;
 }
 
-function browseFiles({ title, multi = false, start = null }) {
-  fb.multi = multi; fb.sel = new Set(); fb.anchor = null;
+function browseFiles({ title, multi = false, start = null, camera = false }) {
+  fb.multi = multi; fb.camera = camera; fb.sel = new Set(); fb.anchor = null;
+  $('#fbFolder').classList.toggle('hidden', !camera);
   $('#fbTitle').textContent = title;
   $('#fbModal').classList.remove('hidden');
   // start: the folder of a path already typed, else the last folder used
-  let dir = start && /[\\/]/.test(start) ? start.replace(/[\\/][^\\/]*\.tiff?$/i, '') : null;
+  let dir = start && /[\\/]/.test(start) ? start.replace(/[^\\/]+\.(?:tiff?|npz)$/i, '') : null;
   fbLoad(dir || store.get('dhpsf.browseDir') || '', true);
   setTimeout(() => $('#fbList').focus(), 0);
   return new Promise((res) => { fb.resolve = res; });
 }
 
 async function fbLoad(path, fallback = false) {
+  const request = ++fb.request;
+  fb.sel.clear(); fb.cwd = null;
+  $('#fbFolder').disabled = true; $('#fbOk').disabled = true;
   $('#fbList').innerHTML = '<div class="fb-empty">loading…</div>';
   try {
-    const r = await api(`/api/browse?path=${encodeURIComponent(path)}`);
+    const r = await api(`/api/browse?path=${encodeURIComponent(path)}${fb.camera ? '&kind=camera' : ''}`);
+    if (request !== fb.request) return;
     Object.assign(fb, { cwd: r.path, parent: r.parent, dirs: r.dirs, files: r.files, sel: new Set(), anchor: null });
     if (r.path !== 'drives') store.set('dhpsf.browseDir', r.path);
+    $('#fbFolder').disabled = r.path === 'drives';
     fbRender();
   } catch (e) {
+    if (request !== fb.request) return;
     if (fallback && path) return fbLoad('', false);
     $('#fbList').innerHTML = `<div class="fb-empty">${esc(e.message)}</div>`;
   }
@@ -99,7 +106,7 @@ function fbRender() {
   for (const f of fb.files) {
     rows.push(`<div class="fb-row${fb.sel.has(f.name) ? ' sel' : ''}" data-kind="file" data-name="${esc(f.name)}" title="${esc(f.name)}"><span class="ic">▦</span><span class="nm">${esc(f.name)}</span><span class="sz">${fmtSize(f.size)}</span><span class="dt">${fmtDate(f.mtime)}</span></div>`);
   }
-  if (!fb.dirs.length && !fb.files.length) rows.push('<div class="fb-empty">no sub-folders or .tif files here</div>');
+  if (!fb.dirs.length && !fb.files.length) rows.push(`<div class="fb-empty">no sub-folders or ${fb.camera ? '.npz' : '.tif'} files here</div>`);
   $('#fbList').innerHTML = rows.join('');
   fbSelChanged();
 }
@@ -112,6 +119,7 @@ function fbSelChanged() {
 }
 
 function fbClose(result) {
+  fb.request++;
   $('#fbModal').classList.add('hidden');
   const r = fb.resolve; fb.resolve = null;
   if (r) r(result);
@@ -142,6 +150,7 @@ function bindBrowser() {
     else if (e.key === 'Enter') { e.preventDefault(); fbChoose(); }
   });
   $('#fbOk').onclick = fbChoose;
+  $('#fbFolder').onclick = () => { if (fb.camera && fb.cwd && fb.cwd !== 'drives') fbClose([fb.cwd]); };
   $('#fbCancel').onclick = () => fbClose(null);
   $('#fbClose').onclick = () => fbClose(null);
 }
@@ -194,7 +203,7 @@ function updateSpan() {
 
 // ------------------------------------------------------------------ detection threshold preview
 const thr = { path: null, info: null, frame: 1, img: null, data: null, token: 0, touched: false,
-  view: { s: 0, tx: 0, ty: 0 }, infos: new Map(), cache: new Map() };
+  view: { s: 0, tx: 0, ty: 0 } };
 
 function snrValue() { return parseFloat($('#anSnr').value); }
 function updateThrSummary() {
@@ -225,8 +234,7 @@ async function thrLoadMovie() {
   thr.info = null; thr.img = null; thr.data = null; thr.view.s = 0;
   thrDraw();
   try {
-    let info = thr.infos.get(path);
-    if (!info) { info = await api(`/api/file_info?path=${encodeURIComponent(path)}`); thr.infos.set(path, info); }
+    const info = await api(`/api/file_info?path=${encodeURIComponent(path)}`);
     if (thr.path !== path) return;
     thr.info = info;
     $('#anThrFrame').max = info.frames;
@@ -247,16 +255,12 @@ function thrSetFrame(f, detect) {
 }
 
 async function thrDetect() {
-  const key = `${thr.path}|${thr.frame}`;
   const tok = ++thr.token;
   thrMessage('');
-  const cached = thr.cache.get(key);
-  if (cached) { thrGotData(cached); return; }
   thr.data = null; thrDraw();
   $('#anThrBusy').classList.remove('hidden');
   try {
-    const d = await api(`/api/preview?path=${encodeURIComponent(thr.path)}&frame=${thr.frame}`);
-    thr.cache.set(key, d);
+    const d = await api(`/api/preview?path=${encodeURIComponent(thr.path)}&frame=${thr.frame}${cameraQuery()}`);
     if (tok === thr.token) thrGotData(d);
   } catch (e) {
     if (tok === thr.token) thrMessage(`Bead detection failed: ${e.message}`);
@@ -375,7 +379,7 @@ function autoObjective() {
   if (kinds.length !== 1) { $('#anObj').value = ''; updatePx(); return; }   // unknown or conflicting: the user decides
   if (PRESET_PX[kinds[0]]) $('#anObj').value = kinds[0];
   else if (guesses[0].pixel_size_guess_um) { $('#anObj').value = 'custom'; $('#anPx').value = guesses[0].pixel_size_guess_um; }
-  else return;
+  else $('#anObj').value = '';
   updatePx();
 }
 
@@ -390,6 +394,7 @@ function autoZStep(i) {
     note.textContent = `z step ${i.z_step_guess_um} µm: ${i.z_step_source}.`;
   } else {
     // never assume a value: a wrong z step scales every z by the same wrong factor
+    if (!form.zTouched) $('#anZStep').value = '';
     note.textContent = `z step not found (${i.z_step_source || 'unknown'}). Enter the distance between calibration planes in µm `
       + '(stage speed × frame interval, e.g. 25 µm/s × 0.04 s = 1 µm).';
     $('#anCalMore').open = true;
@@ -412,6 +417,7 @@ async function checkCalibration(path) {
     el.textContent = (c.verdict === 'ok' ? '✓ ' : '⚠ ') + c.message + (c.verdict === 'ok' ? cached : '');
     el.classList.add(c.verdict === 'ok' ? 'an-ok' : 'an-warn');
   } catch (e) {
+    if (cleanPath($('#anCal').value) !== path) return;
     el.textContent = `calibration check unavailable: ${e.message}`;
     form.calCheck = { verdict: 'ok', message: '', cache: 'none', unchecked: true };   // do not block on a failed check
   }
@@ -425,8 +431,15 @@ function autoName() {
 }
 
 async function setCalibration(path) {
+  const previousSensor = form.calInfo?.sensor_width_px || 2048;
   path = cleanPath(path);
   $('#anCal').value = path;
+  if (path !== form.calPath) {
+    form.calPath = path;
+    form.zTouched = false;
+    $('#anZStep').value = '';
+    $('#anZNote').textContent = '';
+  }
   form.calInfo = null; form.calCheck = null;
   const el = $('#anCalInfo');
   seedRange(null);
@@ -439,6 +452,7 @@ async function setCalibration(path) {
     const i = await inspect(path);
     if (cleanPath($('#anCal').value) !== path) return;   // changed meanwhile
     form.calInfo = i;
+    if (cleanPath($('#anCamera').value) && (i.sensor_width_px || 2048) !== previousSensor) refreshCameraChecks();
     el.textContent = infoText(i);
     el.title = i.warning || '';
     autoZStep(i);
@@ -447,7 +461,10 @@ async function setCalibration(path) {
     updateSteps();
     checkCalibration(path);
     updateSiblings();
-  } catch (e) { el.textContent = `⚠ ${e.message}`; updateSteps(); }
+  } catch (e) {
+    if (cleanPath($('#anCal').value) !== path) return;
+    el.textContent = `⚠ ${e.message}`; updateSteps();
+  }
 }
 
 function movieTag(m) {
@@ -460,20 +477,64 @@ function movieTag(m) {
     : c.verdict === 'dim' ? `<span class="tag warn" title="${esc(c.message)}">dim · dim-data settings</span>`
       : `<span class="tag err" title="${esc(c.message)}">few beads</span>`;
 }
+function missingTiming(m, mode) {
+  return m.info && (mode === 'recorded' || mode === 'lyndsey') &&
+    !m.info.recorded_timing && !(mode === 'lyndsey' && m.info.estimated_timing);
+}
 function renderMovies() {
+  const mode = $('#anTimingMode').value;
+  const camera = cleanPath($('#anCamera').value);
+  const cameraDetails = [];
+  $('#anFrameDtLabel').classList.toggle('hidden', mode !== 'shared');
+  $('#anTimingHint').textContent = ({
+    recorded: 'Speeds use the mean time between the retained frames of each movie.',
+    lyndsey: 'Timestamps take precedence. For Lyndsey’s labelled 1024 × 1024 crops, the estimated acquisition interval is exposure + 5 ms.',
+    shared: 'The entered interval applies to every movie in this analysis.',
+  })[mode] || '';
   $('#anMovies').innerHTML = form.movies.map((m, k) => {
-    const meta = m.error ? m.error : m.info ? infoText(m.info) : '';
+    let meta = m.error ? m.error : m.info ? infoText(m.info) : '';
+    const timing = m.info?.recorded_timing;
+    if (timing) meta += ` · ${timing.mean_interval_ms.toFixed(3)} ms/frame (timestamps)`;
+    else if (mode === 'lyndsey' && m.info?.estimated_timing) meta += ` · ${m.info.estimated_timing.mean_interval_ms} ms/frame (estimated)`;
+    else if (missingTiming(m, mode)) meta += ' · interval unavailable';
+    if (camera) {
+      const record = m.check?.camera_calibration;
+      if (record) {
+        meta += ` · ${baseName(record.map.file)}`;
+        if (record.map.gain_status?.startsWith('estimate')) meta += ' (estimated gain)';
+        if (record.conflicts.length) cameraDetails.push(`${baseName(m.path)} — ${record.conflicts.join(', ')}`);
+      } else if (m.checkError) cameraDetails.push(`${baseName(m.path)} — ${m.checkError}`);
+    }
     return `<li title="${esc(m.path)}"><span class="nm">${esc(baseName(m.path))}</span><span class="meta">${esc(meta)}</span>${movieTag(m)}<button data-k="${k}" title="Remove">✕</button></li>`;
   }).join('');
+  $('#anCameraInfo').textContent = cameraDetails.join(' · ');
   updateSteps();
 }
 function moviesChanged() { renderMovies(); thrInit(); updateSiblings(); }
 
 // quick brightness check of an added movie (a few seconds; the engine picks dim-data settings from it)
 async function checkMovie(m) {
-  try { m.check = await api(`/api/check_movie?path=${encodeURIComponent(m.path)}`); }
-  catch (e) { m.checkError = e.message; }
+  const request = (m.checkRequest || 0) + 1;
+  m.checkRequest = request; m.check = null; m.checkError = null;
+  try {
+    const result = await api(`/api/check_movie?path=${encodeURIComponent(m.path)}${cameraQuery()}`);
+    if (request === m.checkRequest) m.check = result;
+  } catch (e) { if (request === m.checkRequest) m.checkError = e.message; }
   if (form.movies.includes(m)) renderMovies();
+}
+
+function cameraQuery() {
+  const camera = cleanPath($('#anCamera').value);
+  if (!camera) return '';
+  const query = new URLSearchParams({ camera });
+  if (form.calInfo?.sensor_width_px) query.set('sensor_size', Math.round(form.calInfo.sensor_width_px));
+  return '&' + query;
+}
+
+function refreshCameraChecks() {
+  for (const m of form.movies) if (m.info) checkMovie(m);
+  if ($('#anThrSec').open && thr.info) thrDetect();
+  renderMovies();
 }
 
 // "add the other movies in this folder": .tif files next to the last movie that are not yet in the list
@@ -551,9 +612,12 @@ function updateSteps() {
   const reading = form.movies.filter((m) => !m.error && !m.info).length;
   // the brightness check is informative only (the engine checks each movie again), so it never blocks Start
   const checking = form.movies.filter((m) => m.info && !m.check && !m.checkError).length;
+  const timingMode = $('#anTimingMode').value;
   let s2 = ['', 'add at least one movie'];
   if (n && bad) s2 = ['attention', `${bad} unreadable`];
   else if (n && reading) s2 = ['', 'reading…'];
+  else if (form.movies.some(m => missingTiming(m, timingMode))) s2 = ['attention', 'choose timing for movies with unavailable intervals'];
+  else if (n && timingMode === 'shared' && !($('#anFrameDt').valueAsNumber > 0)) s2 = ['attention', 'enter a positive interval in ms'];
   else if (n) s2 = ['done', `${n} movie${n > 1 ? 's' : ''}${checking ? ' · checking brightness…' : ''}`];
   stepState($('#anStep2'), ...s2);
   // step 3: summary
@@ -571,7 +635,7 @@ function updateSteps() {
     rows.push(['Movies', `${n} · ${frames} frames${dim ? ` · ${dim} dim (dim-data settings)` : ''}`]);
   }
   if (obj) rows.push(['Scale', `${obj === 'custom' ? `${$('#anPx').value || '?'} µm/px` : `${obj.replace('x', '×')} · ${PRESET_PX[obj]} µm/px`} · z in ${$('#anTrueDepth').checked ? 'true depth (× 1.33)' : 'stage µm'}`]);
-  if (info && zStepValue()) rows.push(['z step', `${zStepValue()} µm between calibration planes${form.zTouched ? ' (entered)' : ' (from the file name)'}`]);
+  if (info && zStepValue()) rows.push(['z step', `${zStepValue()} µm between calibration planes${form.zTouched ? ' (entered)' : ' (from acquisition settings)'}`]);
   const name = $('#anName').value.trim();
   if (name) rows.push(['Results', `runs/${name}`]);
   if (info && n) rows.push(['Time', `${fmtMin(estimateMinutes())} (you can close this window meanwhile)`]);
@@ -609,10 +673,17 @@ async function start() {
   if (!(px > 0)) return showError('Pixel size must be a positive number.');
   if (!(zStep > 0)) { $('#anCalMore').open = true; return showError('Enter the z step: the distance between calibration planes in µm.'); }
   if (form.calCheck && form.calCheck.verdict !== 'ok') return showError(form.calCheck.message);
+  const interval = $('#anFrameDt');
+  const dt = interval.valueAsNumber;
+  const timingMode = $('#anTimingMode').value;
+  if (timingMode === 'shared' && !(Number.isFinite(dt) && dt > 0)) return showError('Enter a positive repetition interval in milliseconds.');
+  if (form.movies.some(m => missingTiming(m, timingMode))) return showError('A movie has no usable interval for the selected timing method.');
   const body = {
-    calibration: cal, movies: form.movies.map((m) => m.path), pixel_size_um: px, z_step_um: zStep,
+    calibration: cal, movies: form.movies.map((m) => m.path), camera: cleanPath($('#anCamera').value) || null,
+    pixel_size_um: px, z_step_um: form.zTouched ? zStep : null,
     z_range_um: zRange > 0 ? zRange : null, name: $('#anName').value.trim() || null, matlab: $('#anMatlab').checked, true_depth: $('#anTrueDepth').checked,
-    frame_interval_ms: parseFloat($('#anFrameDt').value) > 0 ? parseFloat($('#anFrameDt').value) : null,
+    frame_interval_ms: timingMode === 'shared' ? dt : null,
+    movie_timing: ['recorded', 'lyndsey'].includes(timingMode) ? timingMode : null,
     calibration_planes: range.n && range.path === cal ? [range.a, range.b] : null,
     min_snr: thr.touched ? snrValue() : null,
   };
@@ -628,6 +699,9 @@ async function start() {
 
 function resetForm(keepCalibration = true) {
   form.movies = []; form.nameTouched = false;
+  $('#anFrameDt').value = '';
+  $('#anTimingMode').value = '';
+  $('#anCamera').value = '';
   $('#anName').value = ''; $('#anMovieIn').value = '';
   if (!keepCalibration) { form.objTouched = false; form.zTouched = false; $('#anZStep').value = ''; setCalibration(''); }
   Object.assign(thr, { path: null, info: null, img: null, data: null, touched: false });
@@ -688,7 +762,7 @@ function renderStatus(st) {
     const pre = $('#anLog'); pre.textContent = log; pre.scrollTop = pre.scrollHeight;
   }
   const running = state === 'running';
-  $('#anCancel').classList.toggle('hidden', !running);
+  $('#anCancel').classList.toggle('hidden', !running || st.can_cancel === false);
   $('#anOpen').classList.toggle('hidden', state !== 'done');
   $('#anAgain').classList.toggle('hidden', running);
   if (state === 'error') {
@@ -738,7 +812,11 @@ async function cancel() {
   if (!job) return;
   clearTimeout(pollTimer);
   $('#anCancel').disabled = true;
-  try { renderStatus(await post(`/api/jobs/${job.id}/cancel`, {})); finished({ state: 'cancelled' }); }
+  try {
+    const st = await post(`/api/jobs/${job.id}/cancel`, {});
+    renderStatus(st);
+    if (st.state === 'running') poll(); else finished(st);
+  }
   catch (e) { toast(`Cancel failed: ${e.message}`, 'err'); poll(); }
   finally { $('#anCancel').disabled = false; }
 }
@@ -784,6 +862,11 @@ export function initAnalysis(deps) {
     const r = await browseFiles({ title: 'Movie(s) to analyse', multi: true, start: last });
     if (r) addMovies(r);
   };
+  $('#anCamera').addEventListener('change', refreshCameraChecks);
+  $('#anCameraBrowse').onclick = async () => {
+    const r = await browseFiles({ title: 'Select a camera map or use a folder of maps', camera: true, start: cleanPath($('#anCamera').value) });
+    if (r) { $('#anCamera').value = r[0]; refreshCameraChecks(); }
+  };
   $('#anMovies').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-k]'); if (!b) return;
     form.movies.splice(+b.dataset.k, 1); moviesChanged(); autoName();
@@ -802,6 +885,8 @@ export function initAnalysis(deps) {
   updateThrSummary();
   $('#anObj').addEventListener('change', () => { form.objTouched = true; updatePx(); });
   $('#anName').addEventListener('input', (e) => { form.nameTouched = !!e.target.value.trim(); updateSteps(); });
+  $('#anFrameDt').addEventListener('input', updateSteps);
+  $('#anTimingMode').addEventListener('change', renderMovies);
   $('#anRecent').addEventListener('click', (e) => { const b = e.target.closest('button[data-path]'); if (b) setCalibration(b.dataset.path); });
   // remembered between sessions: these are lab-wide choices, not per-dataset guesses
   for (const [id, key] of [['#anTrueDepth', 'dhpsf.an.trueDepth'], ['#anMatlab', 'dhpsf.an.matlab']]) {
