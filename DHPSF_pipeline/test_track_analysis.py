@@ -33,6 +33,7 @@ class TrackAnalysisTests(unittest.TestCase):
         from pathlib import Path
         from types import SimpleNamespace
         from unittest.mock import patch
+        from scipy.io import savemat
         observations = []
         def stages(data, fit, cls, names, **kwargs):
             obs = data['obs']
@@ -43,20 +44,25 @@ class TrackAnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, TA._threads(1), patch.object(TA, 'fit_stages', stages):
             states = []
             xyz = np.cumsum(np.random.default_rng(31).normal([0., 0., -.12], .04, (15, 3)), axis=0)
-            for direction, sign in [('up', 1.), ('stack', -1.)]:
+            for direction, sign in [('up', 1.), ('stack', -1.), ('archive', 1.)]:
                 path = Path(tmp)/direction
                 path.mkdir()
                 info = dict(pixel_size_um=.5, movies={'bead':{}}, z_convention=direction)
-                (path/'run_info.json').write_text(json.dumps(info))
+                if direction == 'archive':
+                    savemat(path/'bead_payload.mat', {'metadataJSON': json.dumps({'z_convention':'up','pixel_size_um':.5})})
+                else:
+                    (path/'run_info.json').write_text(json.dumps(info))
                 rows = np.column_stack((np.arange(1, 16), np.ones(15), xyz*[1., 1., sign], np.full((15, 3), .03)))
                 np.savetxt(path/'bead_localizations.csv', rows, delimiter=',', comments='',
                            header='frame_number,track_number,xMean,yMean,zMicrons,xPrecisionPx,yPrecisionPx,zPrecisionUm')
                 TA.analyse(path, coords='raw', stages=('still', 'indent'), kappa=1., frame_interval_ms=6.)
                 states.append(np.genfromtxt(path/'bead_motion_states.csv', names=True, delimiter=','))
-            np.testing.assert_array_equal(*observations)
+            for observed in observations[1:]:
+                np.testing.assert_array_equal(observations[0], observed)
             for name in states[0].dtype.names:
                 sign = -1. if name in ('vz','refine_dz_um') else 1.
                 np.testing.assert_array_equal(states[0][name], sign*states[1][name])
+                np.testing.assert_array_equal(states[0][name], states[2][name])
 
     def test_single_track_fits_are_invariant_to_batch_padding(self):
         rng = np.random.default_rng(294)

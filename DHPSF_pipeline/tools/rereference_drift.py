@@ -34,7 +34,7 @@ import scipy.io
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # the pipeline folder (this script is in tools/)
 import pipeline as P
-from result_io import MEDIAN_DRIFT, result_z_convention, saved_movie_settings, z_is_up
+from result_io import MEDIAN_DRIFT, movie_payload_metadata, result_z_convention, saved_movie_settings, z_is_up
 from tools.result_migration import export_metadata, migration, repair_native_tables
 
 STAB = ('xStabilized', 'yStabilized', 'zStabilized')
@@ -163,7 +163,7 @@ def legacy_export_z_shift(tx, shifter, table, mat, movie, meta, dz):
     frames = sorted(by_frame)
     v = np.asarray([by_frame[k] for k in frames])
     v = np.where(np.isfinite(v), v, 0.)
-    if meta.get('z_convention') and z_is_up(meta['z_convention']) != z_is_up(result_z_convention(tx.folder)):
+    if meta.get('z_convention') and z_is_up(meta['z_convention']) != z_is_up(result_z_convention(tx.folder, movie=movie)):
         v = -v
     ix = {f: i for i, f in enumerate(frames)}
     ok = np.array([np.isfinite(value) and f in ix for f, value in zip(data['frame_number'], measured)], dtype=bool)
@@ -181,7 +181,6 @@ def legacy_export_z_shift(tx, shifter, table, mat, movie, meta, dz):
 
 def shift_exports(tx, shifter, shifts, info):
     folder, ex = tx.folder, tx.folder/'exports'
-    current_is_up = z_is_up(result_z_convention(folder, info))
     for stem in sorted({p.stem for p in ex.glob('*') if p.suffix in {'.csv', '.mat'}}):
         mat, table = ex/(stem+'.mat'), ex/(stem+'.csv')
         if table.is_file():
@@ -210,7 +209,7 @@ def shift_exports(tx, shifter, shifts, info):
             continue
         med = shifts[movie]
         dz = med.get('dz', 0.)
-        if meta.get('z_convention') and z_is_up(meta['z_convention']) != current_is_up:
+        if meta.get('z_convention') and z_is_up(meta['z_convention']) != z_is_up(result_z_convention(folder, info, movie)):
             dz = -dz  # the viewer may already have reflected this export into lab z
         offsets = dict(zip(STAB, (med['dx'], med['dy'], dz)))
         if any(c in header for c in ('xAnalysis', 'yAnalysis', 'zAnalysis')):
@@ -247,7 +246,9 @@ def rereference(folder, dry=False, matlab=None):
         marker = folder/'drift_reference.json'
         info_path, summary_path = folder/'run_info.json', folder/'summary.json'
         info = json.loads(info_path.read_text()) if info_path.is_file() else {}
-        if (marker.is_file() and json.loads(marker.read_text()).get('reference') == MEDIAN_DRIFT) or info.get('drift_reference') == MEDIAN_DRIFT:
+        summary = json.loads(tx.source(summary_path).read_text()) if summary_path.is_file() else None
+        recorded = info.get('drift_reference') or (summary or {}).get('drift_reference')
+        if (marker.is_file() and json.loads(marker.read_text()).get('reference') == MEDIAN_DRIFT) or recorded == MEDIAN_DRIFT:
             repair_native_tables(tx, marker.name, matlab, P.ROOT)
             print(f'{folder}: already referenced to the median')
             return {}
@@ -256,10 +257,13 @@ def rereference(folder, dry=False, matlab=None):
             print(f'{folder}: no drift files')
             return {}
         shifter = Shifter(tx)
-        summary = json.loads(tx.source(summary_path).read_text()) if summary_path.is_file() else None
         shifts = {}
         for path in drifts:
             movie = path.name.removesuffix('_drift.csv')
+            metadata, _ = movie_payload_metadata(folder, movie)
+            if (metadata or {}).get('drift_reference') == MEDIAN_DRIFT:
+                shifts[movie] = {}
+                continue
             med, maxima = shifter.drift(path)
             shifts[movie] = med
             if not any(med.values()):

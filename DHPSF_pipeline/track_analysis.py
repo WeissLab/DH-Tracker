@@ -44,7 +44,7 @@ from uuid import UUID, uuid4
 import numpy as np
 import torch
 from acquisition_metadata import recorded_timing
-from result_io import (MOTION_NO_ELIGIBLE_TRACKS, REFINEMENT_DYNAMICS, camera_interval_assumption, content_sha256, file_version, require_localizations_ready, motion_publish_marker, replace_output,
+from result_io import (MOTION_NO_ELIGIBLE_TRACKS, REFINEMENT_DYNAMICS, camera_interval_assumption, content_sha256, declared_movies, file_version, require_localizations_ready, motion_publish_marker, replace_output,
                        movie_pixel_calibration, result_publish_lock, result_z_convention, run_motion_timing, write_json_atomic, z_is_up)
 
 torch.set_default_dtype(torch.float64)
@@ -576,6 +576,8 @@ def _single_model_output(data, obs, var, mask, llB, pB, llC, pC, llD, pD):
 
 def classify(fit, alpha=.05):
     """aTrack's likelihood-ratio test: rho = L_Brownian / L_alternative < alpha rejects Brownian motion."""
+    if not 0 < alpha <= 1:
+        raise ValueError('alpha must be a likelihood-ratio threshold in (0, 1]')
     log_rho_c = fit['ll_brownian']-fit['ll_confined']
     log_rho_d = fit['ll_brownian']-fit['ll_directed']
     la = math.log(alpha)
@@ -1690,12 +1692,17 @@ def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', al
     if use_run_timing and frame_interval_ms is not None:
         raise ValueError('select either the saved acquisition timing or a shared frame interval')
     results = Path(results)
-    info = json.loads((results/'run_info.json').read_text())
+    run_info = results/'run_info.json'
+    info = json.loads(run_info.read_text(encoding='utf-8-sig')) if run_info.is_file() else {}
     require_localizations_ready(results, info, movie)
-    reflect_stages = bool(stages) and not z_is_up(result_z_convention(results, info))
-    movies = [movie] if movie else list(info['movies'])
+    movies = [movie] if movie else declared_movies(info)
+    if movies is None:
+        movies = sorted(p.name.removesuffix('_localizations.csv') for p in results.glob('*_localizations.csv'))
+        if not movies:
+            raise ValueError(f'{results}: no localization tables available for motion analysis')
     summaries = {}
     for name in movies:
+        reflect_stages = bool(stages) and not z_is_up(result_z_convention(results, info, name))
         px, pixel_source = movie_pixel_calibration(results, name, info)
         saved_ms, saved_source = run_motion_timing(info, name)
         interval_ms = saved_ms if use_run_timing else frame_interval_ms
@@ -1706,7 +1713,7 @@ def analyse(results, movie=None, frame_interval_ms=None, coords='stabilized', al
             camera_ms, camera_source = camera_interval_assumption(results, name, info)
             if interval_ms == camera_ms:
                 interval_source = camera_source
-            movie_record = info['movies'].get(name) if isinstance(info['movies'], dict) else None
+            movie_record = info['movies'].get(name) if isinstance(info.get('movies'), dict) else None
             if isinstance(movie_record, dict) and movie_record.get('path'):
                 timestamps = recorded_timing(movie_record['path'])
                 if timestamps and math.isclose(timestamps['mean_interval_ms'], interval_ms, rel_tol=1e-12):

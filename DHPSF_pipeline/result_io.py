@@ -26,8 +26,8 @@ def z_is_up(value):
     return str(value or '').strip().lower().split(':', 1)[0] == 'up'
 
 
-def result_z_convention(folder, info=None):
-    """Use the conversion marker or the acquisition run information. Early runs used stack z."""
+def result_z_convention(folder, info=None, movie=None):
+    """Recover the recorded height convention, including archives missing their run manifest."""
     folder = Path(folder)
     marker = folder/'z_convention.json'
     if marker.is_file():
@@ -37,7 +37,54 @@ def result_z_convention(folder, info=None):
     if info is None:
         path = folder/'run_info.json'
         info = json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
-    return info.get('z_convention', 'stack')
+    if info.get('z_convention'):
+        return info['z_convention']
+    if movie is not None:
+        names = (movie_file_stem(movie),)
+    else:
+        suffixes = ('_payload.mat', '_localizations.csv', '_payload.csv', '_drift.csv', '_rejected.csv')
+        names = {p.name[:-len(suffix)] for suffix in suffixes for p in folder.glob('*'+suffix)}
+        declared = declared_movies(info)
+        if declared is not None:
+            names.intersection_update(declared)
+    directions, missing, problems = set(), not names, []
+    for name in names:
+        meta, problem = movie_payload_metadata(folder, name)
+        if problem:
+            problems.append(f'{name}_payload.mat')
+        value = (meta or {}).get('z_convention')
+        if value:
+            directions.add(z_is_up(value))
+        else:
+            missing = True
+    if missing or movie is None:
+        global_directions = set()
+        summary = folder/'summary.json'
+        if summary.is_file():
+            value = json.loads(summary.read_text(encoding='utf-8-sig')).get('z_convention')
+            if value:
+                global_directions.add(z_is_up(value))
+        calibration = folder/'calibration.npz'
+        if calibration.is_file():
+            value = _calibration_z_convention(calibration, file_version(calibration))
+            if value:
+                global_directions.add(z_is_up(value))
+        if problems and not global_directions:
+            raise ValueError(f'{", ".join(problems)}: cannot read the recorded z convention')
+        directions.update(global_directions)
+        if missing and not global_directions:
+            directions.add(False)
+    if len(directions) > 1:
+        raise ValueError('These result files use different z conventions. Keep each acquisition with its own result tables.')
+    return 'up' if directions == {True} else 'stack'
+
+
+@lru_cache(maxsize=32)
+def _calibration_z_convention(path, version):
+    import numpy as np
+    with np.load(path, allow_pickle=False) as cal:
+        value = cal['z_convention'].item() if 'z_convention' in cal else None
+        return value.decode('utf-8') if isinstance(value, bytes) else value
 
 
 def file_version(path: Path):
@@ -174,8 +221,8 @@ def require_localizations_ready(folder, info, movie=None):
 
 
 @lru_cache(maxsize=128)
-def _payload_configuration(payload, version):
-    """Read only the settings, once per on-disk version of a movie payload."""
+def _payload_metadata(payload, version):
+    """Read acquisition metadata once per on-disk version, without loading the localization matrices."""
     from scipy.io import loadmat
     from scipy.io.matlab import MatReadError
     try:
@@ -186,11 +233,16 @@ def _payload_configuration(payload, version):
         decoded = json.loads(raw.decode('utf-8-sig') if isinstance(raw, bytes) else str(raw))
         if not isinstance(decoded, dict) or (decoded.get('configuration') is not None and not isinstance(decoded['configuration'], dict)):
             raise ValueError('invalid movie configuration record')
-        return decoded.get('configuration'), None
+        return {k: decoded[k] for k in ('configuration', 'pixel_size_um', 'z_convention', 'drift_reference') if k in decoded}, None
     except (MatReadError, ValueError, OSError, TypeError, IndexError, EOFError, NotImplementedError, zlib.error) as exc:
         message = f'{payload.name} settings unavailable'
         warnings.warn(f'{message} ({exc}); using the remaining saved settings', RuntimeWarning, stacklevel=2)
         return None, message
+
+
+def movie_payload_metadata(folder, name):
+    payload = Path(folder)/f'{movie_file_stem(name)}_payload.mat'
+    return _payload_metadata(payload, file_version(payload)) if payload.is_file() else (None, None)
 
 
 def saved_movie_settings(folder: Path, name: str, info=None, *, source_for=None):
@@ -210,15 +262,19 @@ def saved_movie_settings(folder: Path, name: str, info=None, *, source_for=None)
         settings.setdefault('camera_offset_y', movie['offset'][1])
     from_run = bool(settings) if source_for is None else source_for in settings
     source = 'run information' if from_run else 'defaults'
-    payload = folder/f'{name}_payload.mat'
-    if payload.is_file():
-        saved, problem = _payload_configuration(payload, file_version(payload))
+    metadata, problem = movie_payload_metadata(folder, name)
+    if metadata or problem:
+        saved = (metadata or {}).get('configuration')
         if saved:
             settings.update(saved)
             if source_for is None or source_for in saved:
                 source = 'saved movie configuration'
         elif problem:
             source += f' ({problem})'
+        if metadata and 'pixel_size_um' in metadata and 'pixel_size_um' not in (saved or {}):
+            settings['pixel_size_um'] = metadata['pixel_size_um']
+            if source_for in (None, 'pixel_size_um'):
+                source = 'saved movie metadata'
     return settings, source
 
 

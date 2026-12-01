@@ -127,10 +127,10 @@ def motion_files(results: Path, movie: str):
     return (t, s) if t.is_file() and s.is_file() else None
 
 
-def stage_direction_stale(results, summary):
+def stage_direction_stale(results, summary, movie=None):
     stages = summary.get('stages') if isinstance(summary, dict) else None
     return bool(isinstance(stages, dict) and stages and (stages.get('direction_requires_refit') or
-                (not z_is_up(stages.get('direction_z_convention')) and z_is_stack(results))))
+                (not z_is_up(stages.get('direction_z_convention')) and z_is_stack(results, movie))))
 
 
 def motion_pixel_size_stale(results, movie, summary):
@@ -213,7 +213,7 @@ def motion_snapshot(results: Path, movie: str) -> tuple:
         return "incomplete", None, None
     if not digest and loc is not None and min(v[1] for v in versions) < loc.stat().st_mtime_ns:
         return "stale", versions, None
-    if stage_direction_stale(results, report) or motion_pixel_size_stale(results, movie, report):
+    if stage_direction_stale(results, report, movie) or motion_pixel_size_stale(results, movie, report):
         return "stale", versions, None
     return "current", versions, motion_timing(Path(results), movie, report)
 
@@ -290,9 +290,9 @@ def attach_motion(loc: dict, results: Path, movie: str) -> None:
 LEGACY_Z_COLUMNS = ("zMicrons", "zStabilized", "refDz")
 
 
-def z_is_stack(results) -> bool:
+def z_is_stack(results, movie=None) -> bool:
     """True for a result folder in the old stack-index z convention (no z_convention "up" recorded)."""
-    return not z_is_up(result_z_convention(results))
+    return not z_is_up(result_z_convention(results, movie=movie))
 
 
 def motion_info(state, movie: str) -> dict:
@@ -319,7 +319,7 @@ def motion_info(state, movie: str) -> dict:
         interval, _ = run_motion_timing(run_info, movie)
     return {"state": s, "summary": summary, "timing": timing, "frame_interval_ms": interval, "job": state.motion_job(movie),
             "pixel_size_stale": s == 'stale' and motion_pixel_size_stale(results, movie, summary),
-            "stage_direction_stale": s == 'stale' and stage_direction_stale(results, summary)}
+            "stage_direction_stale": s == 'stale' and stage_direction_stale(results, summary, movie)}
 
 
 DRIFT_Z_SIGMA = 3.0   # frames; matches pipeline Config.drift_z_smooth_frames
@@ -1067,7 +1067,7 @@ class State:
     def loc(self, movie: str) -> dict | None:
         if not self.results_listed(movie):
             return None
-        flip = z_is_stack(self.results)
+        flip = z_is_stack(self.results, movie)
         key = ("loc", movie, flip)
         path = find_localization_file(self.results, movie)
         for _ in range(2):
@@ -1127,14 +1127,14 @@ class State:
     def rejected(self, movie: str) -> dict | None:
         if not self.results_listed(movie):
             return None
-        flip = z_is_stack(self.results)
+        flip = z_is_stack(self.results, movie)
         return self._cached(("rej", movie, flip), find_rejected_file(self.results, movie),
                             lambda p, token: self._load_loc(p, token, None, flip))
 
     def drift(self, movie: str) -> dict | None:
         if not self.results_listed(movie):
             return None
-        flip = z_is_stack(self.results)
+        flip = z_is_stack(self.results, movie)
 
         def _load(p, token):
             d = load_drift(p)

@@ -65,6 +65,39 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(convert(self.root), [])
         self.assertEqual(loadmat(payload)['localizationMatrix'][0, 7], -8.)
 
+    def test_archived_height_is_preserved_without_the_run_manifest(self):
+        from result_io import result_z_convention
+        self.info.unlink()
+        payload = self.root/'cell_payload.mat'
+        savemat(payload, {'localizationMatrix': np.full((1,10), 8.),
+                          'metadataJSON': json.dumps({'z_convention': 'up: height'})})
+        before = [p.read_bytes() for p in (self.loc, self.drift, payload)]
+        self.assertEqual(result_z_convention(self.root), 'up')
+        self.assertEqual(convert(self.root), [])
+        self.assertEqual([p.read_bytes() for p in (self.loc, self.drift, payload)], before)
+        other = self.root/'older_localizations.csv'
+        other.write_text('frame_number,zMicrons\n1,2\n')
+        self.assertEqual(result_z_convention(self.root, movie='older'), 'stack')
+        self.assertEqual(result_z_convention(self.root, movie='cell'), 'up')
+        with self.assertRaisesRegex(ValueError, 'different z conventions'):
+            convert(self.root)
+        np.savez(self.root/'calibration.npz', z_convention='up')
+        self.assertEqual(result_z_convention(self.root, movie='older'), 'up')
+        self.assertEqual(convert(self.root), [])
+        self.assertEqual([p.read_bytes() for p in (self.loc, self.drift, payload)], before)
+
+    def test_archived_median_reference_is_preserved_for_its_own_movie(self):
+        from result_io import MEDIAN_DRIFT
+        self.info.unlink()
+        payload = self.root/'cell_payload.mat'
+        savemat(payload, {'metadataJSON': json.dumps({'drift_reference': MEDIAN_DRIFT})})
+        before = [p.read_bytes() for p in (self.loc, self.drift, payload)]
+        (self.root/'older_drift.csv').write_text('frame_number,dx,dy,dz\n1,0,0,0\n2,2,4,6\n3,4,8,12\n')
+        result = rereference(self.root)
+        self.assertEqual(result['older']['dx'], 2.)
+        self.assertEqual(result['cell'], {})
+        self.assertEqual([p.read_bytes() for p in (self.loc, self.drift, payload)], before)
+
     def test_drift_shifts_only_selected_analysis_axes_and_exact_movie(self):
         (self.root/'cell_a_drift.csv').write_text('dx,dy,dz,dzRaw\n10,20,30,30\n')
         columns = ('xStabilized','yStabilized','zStabilized','xAnalysis','yAnalysis','zAnalysis','refDz')
