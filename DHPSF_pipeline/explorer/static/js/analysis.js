@@ -13,7 +13,7 @@ let pollTimer = null;
 let lastLog = '';
 
 export function isModalOpen() {
-  return !$('#anModal').classList.contains('hidden') || !$('#fbModal').classList.contains('hidden');
+  return !!document.querySelector('dialog[open]');
 }
 
 // ------------------------------------------------------------------ small helpers
@@ -56,11 +56,11 @@ function browseFiles({ title, multi = false, start = null, camera = false }) {
   fb.multi = multi; fb.camera = camera; fb.sel = new Set(); fb.anchor = null;
   $('#fbFolder').classList.toggle('hidden', !camera);
   $('#fbTitle').textContent = title;
-  $('#fbModal').classList.remove('hidden');
+  $('#fbModal').showModal();
   // start: the folder of a path already typed, else the last folder used
   let dir = start && /[\\/]/.test(start) ? start.replace(/[^\\/]+\.(?:tiff?|npz)$/i, '') : null;
   fbLoad(dir || store.get('dhpsf.browseDir') || '', true);
-  setTimeout(() => $('#fbList').focus(), 0);
+  $('#fbList').focus();
   return new Promise((res) => { fb.resolve = res; });
 }
 
@@ -120,7 +120,7 @@ function fbSelChanged() {
 
 function fbClose(result) {
   fb.request++;
-  $('#fbModal').classList.add('hidden');
+  $('#fbModal').close();
   const r = fb.resolve; fb.resolve = null;
   if (r) r(result);
 }
@@ -831,13 +831,13 @@ async function resumeCurrent() {
 // ------------------------------------------------------------------ modal
 function openModal() {
   showView(job && !job.acknowledged ? 'progress' : 'form');
-  $('#anModal').classList.remove('hidden');
+  $('#anModal').showModal();
   if (!cleanPath($('#anCal').value)) loadRecent();
   updateSteps();
-  if (!job || job.acknowledged) setTimeout(() => (!$('#anCal').value ? $('#anCal') : $('#anMovieIn')).focus(), 0);
+  if (!job || job.acknowledged) (!$('#anCal').value ? $('#anCal') : $('#anMovieIn')).focus();
 }
 function closeModal() {
-  $('#anModal').classList.add('hidden');
+  $('#anModal').close();
   if (job && job.state !== 'running') { job.acknowledged = true; updateBadge(job.state, 100); showView('form'); }
 }
 
@@ -846,6 +846,7 @@ export function initAnalysis(deps) {
   bindBrowser();
   updatePx();
   $('#btnNewAnalysis').onclick = openModal;
+  $('#emptyNew').onclick = openModal;
   $('#jobBadge').onclick = openModal;
   $('#anClose').onclick = closeModal;
   $('#anModal').addEventListener('mousedown', (e) => { if (e.target.id === 'anModal') closeModal(); });
@@ -900,15 +901,24 @@ export function initAnalysis(deps) {
     if (!job) return;
     const id = job.run_id;
     job.acknowledged = true; updateBadge('done', 100);
-    $('#anModal').classList.add('hidden'); showView('form'); resetForm();
+    $('#anModal').close(); showView('form'); resetForm();
     await openRun(id);
+    $('#movieSel').focus();
   };
   $('#anAgain').onclick = () => { if (job) { job.acknowledged = true; updateBadge(job.state, 100); } resetForm(); showView('form'); };
-  // Esc closes the file browser first, then the analysis window
-  window.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    if (!$('#fbModal').classList.contains('hidden')) { fbClose(null); e.stopPropagation(); e.preventDefault(); }
-    else if (!$('#anModal').classList.contains('hidden')) { closeModal(); e.stopPropagation(); e.preventDefault(); }
-  }, true);
+  $('#fbModal').addEventListener('cancel', (e) => { e.preventDefault(); fbClose(null); });
+  $('#anModal').addEventListener('cancel', (e) => { e.preventDefault(); closeModal(); });
+  for (const dialog of document.querySelectorAll('dialog')) {
+    dialog.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      const controls = [...dialog.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled, summary, a[href], [tabindex="0"]')]
+        .filter(el => el.getClientRects().length && el.checkVisibility());
+      const first = controls[0], last = controls.at(-1);
+      if (first && (e.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
+    });
+  }
   resumeCurrent();   // page reloaded while an analysis runs
 }

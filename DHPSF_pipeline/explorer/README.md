@@ -36,12 +36,14 @@ Options:
   - **New analysis** starts an analysis. While one runs, an "analysing… N%" badge sits next to it; click the badge to see progress.
   - Frame step, play/pause and a frame slider.
   - **Markers** (centre, lobes and joining line of every bead in the current frame) and **Trails** (each bead's path over the last N frames) toggles, and a colour-by menu.
-  - Three independent coordinate switches as clickable badges (also in Controls › Coordinates):
+  - Coordinate switches in the toolbar are also available in Controls › Coordinates.
     - **correction**: the lateral shift-with-depth correction, xCorrected/yCorrected.
     - **XY stab**: subtracts the whole-field XY drift; the movie frames are shifted to match.
     - **Z stab**: subtracts the whole-field z drift (smoothed over time).
+    - **Kalman** switches between measured and Kalman-smoothed positions. It stays visible in both states when refinement is available. The movie markers always show measured XY, with the frame shift applied when XY stabilization is on.
     They drive the 3D view, plots, table, displacement arrows and the exported xAnalysis/yAnalysis/zAnalysis columns.
 - A divider between the movie and the side panel: drag to resize, double-click to reset.
+  - At window widths of 720 pixels or less, choose **Movie**, **3D**, **Tracks** or **Deformation** to use the full width for that view.
   - Status badges showing corrected or stabilized coordinates, re-tracking and active filters.
   - ▤ shows or hides the side panel, and ? opens help.
 - **Movie**: wheel zooms and drag pans. A floating toolbar holds pan/select, rectangle, lasso and polygon ROI tools, and fit-to-view. A selection pill shows the current selection and the number of ROIs, with ☆ and ✕ buttons.
@@ -49,7 +51,7 @@ Options:
   - **Starred tracks**: ☆ in the pill stars the selected track(s), and ★ unstars them. Starred tracks stay as chips under the pill: click one to select and show it, Shift/Ctrl-click to add or remove it, and "all ★" selects them all. Stars are kept per run and movie in this browser, and can be exported (Export › starred → CSV/MAT). They refer to the pipeline's track numbers, so they are hidden while a re-tracking is active.
 - **Side panel**, with three tabs (3D, Tracks, Deformation):
   - **3D**: all tracks, with z as height (up +, so the indentation points down), coloured by frame (parula colour map). Selected tracks are highlighted, and each track has a marker at the current frame. Click a track to select it.
-  - **Tracks**: a sortable, virtualized track table plus plots for the selected tracks: z, Δx/Δy and 3D |Δr| against frame. A drift plot appears when a drift file exists.
+  - **Tracks** shows a sortable table and plots of z, Δx/Δy and 3D |Δr| against frame. Scroll the table sideways for all columns. The track ID stays pinned. With keyboard focus on the grid, use Up and Down to move, Space to select and Enter to go to the bead. The column header buttons sort the table. A drift plot appears when a drift file exists.
   - **Z stabilization** uses the time-smoothed z drift (σ = 3 frames). Drift files from older runs, which have no `dzRaw` column, are smoothed on loading. The drift plot shows the smoothed dz, with the per-frame dz in red. The per-frame curve zigzags around the smoothed one, because its frame-to-frame steps are anticorrelated noise. In the Δx/Δy plot, Δx is the dark and Δy the light shade of each track's colour.
   - **Deformation**: a map of how the material moved, from a reference frame (**ref**, the undeformed state; shared with the displacement arrows' frame A) to the current movie frame. It follows playback.
     - Each bead present in both frames gives a measured displacement (x, y, z in µm). By default (⋯ › positions: **best**) the positions are lateral-corrected, whole-field drift removed in XY and Z, and refined by the motion analysis, whatever the Coordinates setting, so drift never counts as deformation; **as displayed** uses the Coordinates setting instead. These are interpolated into a continuous 3D field by Gaussian-process (kriging) interpolation: a smooth random field with a squared-exponential covariance and an unknown constant mean. The weight for each displacement component uses the errors at both frames. Each axis uses its Kalman uncertainty when available, then its measured localization precision. If both are missing, the assumed SD is 0.1 px in x or y and 0.5 µm in z. The fit compares every eligible frame with the reference and selects the one with the largest 98th percentile of bead displacement. It estimates the smoothing length ℓ and the three field amplitudes there by maximum likelihood and keeps them fixed during playback. The smoothing control also accepts a length in µm.

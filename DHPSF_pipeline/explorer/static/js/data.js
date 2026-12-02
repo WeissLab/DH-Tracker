@@ -126,6 +126,12 @@ export function coordLabel(c) {
   return (c.corr ? 'lateral-corrected' : 'raw') + (stab.length ? ` · ${stab.join(' + ')} stabilized` : '') + (c.refined ? ' · refined' : '');
 }
 
+// Visible view labels follow the transformations actually available in this movie.
+export function positionLabel(c) {
+  return [c.refined ? 'Kalman-smoothed where available' : 'Measured positions',
+    c.corr && 'lateral-corrected', c.xy && 'XY stabilized', c.z && 'Z stabilized'].filter(Boolean).join(' · ');
+}
+
 export function setCoords(ds, coords, drift) {
   const { n, cols, frame, has } = ds;
   const c = { corr: !!coords.corr && has.corrCols, xy: !!coords.xy && !!drift, z: !!coords.z && !!drift,

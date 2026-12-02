@@ -159,12 +159,20 @@ export function initMovie() {
 }
 
 function resize() {
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  if (!w || !h) return;
+  const fitted = Math.abs(view.s - 0.98 * Math.min(cssW / W, cssH / H)) < 1e-6
+    && Math.abs(view.tx - (cssW - W * view.s) / 2) < 1 && Math.abs(view.ty - (cssH - H * view.s) / 2) < 1;
+  // Keep a fitted movie fully visible. A zoomed or panned view keeps its centre bead.
+  view.tx += (w - cssW) / 2;
+  view.ty += (h - cssH) / 2;
   dpr = window.devicePixelRatio || 1;
-  cssW = wrap.clientWidth; cssH = wrap.clientHeight;
+  cssW = w; cssH = h;
   canvas.width = Math.max(1, Math.round(cssW * dpr));
   canvas.height = Math.max(1, Math.round(cssH * dpr));
   canvas.style.width = cssW + 'px'; canvas.style.height = cssH + 'px';
-  redraw();
+  if (fitted) fitView();
+  else redraw();
 }
 
 export function setImageSize(w, h) { W = w; H = h; lastImg = null; }

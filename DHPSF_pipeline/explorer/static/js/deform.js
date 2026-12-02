@@ -12,7 +12,7 @@
 // the frame of largest displacement), so playback only moves the surface, never the axes.
 import { S, PX_UM, withRun } from './state.js';
 import { on, emit, $, throttle, debounce, percentile, inferno, rdbu, toast, downloadUrl, startTask, nextPaint } from './util.js';
-import { rowAt, setCoords } from './data.js';
+import { rowAt, setCoords, positionLabel } from './data.js';
 import { fitHyperSteps, condition } from './gp.js';
 import { referenceVariances } from './kalman.js';
 
@@ -336,7 +336,10 @@ function showAutoValues(h, arrowScale) {
 
 export function refresh() { if (vis() && dirty) draw(); }
 
-function info(html, tip = '') { const el = $('#dfInfo'); el.innerHTML = html; el.title = tip; }
+function info(html, tip = '') {
+  $('#dfCoords').textContent = S.ds ? positionLabel(positions().coords) : '';
+  const el = $('#dfInfo'); el.innerHTML = html; el.title = tip;
+}
 
 // the camera as shown (Plotly re-applies the layout camera on every react)
 function liveCamera() {

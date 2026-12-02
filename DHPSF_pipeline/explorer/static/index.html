@@ -14,7 +14,7 @@
   <select id="runSel" title="Result set (analysis run)"></select>
   <select id="movieSel" title="Movie"></select>
   <button id="btnNewAnalysis" title="Analyse new data: a calibration z-stack plus one or more movies">New analysis</button>
-  <span id="jobBadge" class="badge job hidden" title="Analysis in progress; click to show"></span>
+  <button id="jobBadge" class="badge job hidden" title="Show analysis progress"></button>
   <div class="transport">
     <button id="btnPrev" class="icon" title="Previous frame">‹</button>
     <button id="btnPlay" class="icon play" title="Play / pause">▶</button>
@@ -38,7 +38,7 @@
 <main id="layout">
   <section id="stage">
     <div id="movieWrap">
-      <canvas id="movieCanvas" tabindex="0"></canvas>
+      <canvas id="movieCanvas" tabindex="0" aria-label="Microscopy movie with measured bead positions"></canvas>
       <div id="toolbar">
         <button data-tool="pan" class="tool active" title="Pan / click a bead to select its track">✋</button>
         <button data-tool="rect" class="tool" title="Rectangle ROI: drag to select the tracks inside (replaces the selection); hold Shift to add, Alt to remove">▭</button>
@@ -60,7 +60,7 @@
         <button id="emptyNew" class="primary">New analysis</button>
       </div>
     </div>
-    <div id="statusbar"><span id="cursorInfo" class="mono"></span><span class="spacer"></span><span id="dataInfo" class="dim"></span></div>
+    <div id="statusbar"><span id="moviePositions"></span><span id="cursorInfo" class="mono"></span><span class="spacer"></span><span id="dataInfo" class="dim"></span></div>
 
     <aside id="drawer" class="closed" aria-hidden="true">
       <div class="drawer-head"><b>Controls</b><button id="btnDrawerClose" class="icon" title="Close">✕</button></div>
@@ -226,12 +226,13 @@
   </section>
 
   <div id="splitter" role="separator" aria-orientation="vertical" title="Drag to resize the movie and side panel · double-click to reset"></div>
+  <nav class="tabs" aria-label="Explorer view">
+    <button data-tab="movie" id="movieTab" class="tab" aria-controls="stage">Movie</button>
+    <button data-tab="3d" class="tab active" aria-controls="pane3d" title="3D tracks">3D</button>
+    <button data-tab="tracks" class="tab" aria-controls="paneTracks" title="Track table and per-track plots">Tracks</button>
+    <button data-tab="deform" class="tab" aria-controls="paneDeform" title="Deformation map: bead displacements from a reference frame, interpolated through the volume">Deformation</button>
+  </nav>
   <section id="panel">
-    <nav class="tabs">
-      <button data-tab="3d" class="tab active" title="3D tracks">3D</button>
-      <button data-tab="tracks" class="tab" title="Track table and per-track plots">Tracks</button>
-      <button data-tab="deform" class="tab" title="Deformation map: bead displacements from a reference frame, interpolated through the volume">Deformation</button>
-    </nav>
     <div id="pane3d" class="pane">
       <div class="pane-tools">
         <select id="v3Color" title="Colour 3D tracks by"><option value="frame">frame (parula)</option><option value="track">track</option><option value="z">z</option><option value="motion" id="v3ColorMotion" hidden>moving</option><option value="stage" id="v3ColorStage" hidden>stage</option></select>
@@ -244,13 +245,20 @@
           </div>
         </details>
       </div>
+      <div id="v3Coords" class="hint"></div>
       <div id="plot3d" class="plot"></div>
     </div>
     <div id="paneTracks" class="pane hidden">
-      <div class="tbl-top"><b>Tracks</b> <span id="tableCount" class="dim"></span></div>
-      <div id="tbl" title="Click: select · Ctrl-click: toggle · Shift-click: range · Double-click: go to track">
-        <div id="tblHead" class="thead"></div>
-        <div id="tblScroll"><div id="tblSpacer"></div><div id="tblBody"></div></div>
+      <div class="tbl-top"><b>Tracks</b> <span id="tableCount" class="dim"></span><div id="trackCoords" class="dim"></div></div>
+      <div id="tbl">
+        <div id="tblScroll" role="grid" aria-label="Tracks" aria-multiselectable="true" tabindex="0"
+             aria-description="Arrow keys move between tracks. Space selects. Enter goes to the track in the movie."
+             title="Arrows move between tracks. Space selects. Enter or double-click goes to the track.">
+          <div id="tblGrid" role="presentation">
+            <div id="tblHead" class="thead" role="row" aria-rowindex="1"></div>
+            <div id="tblSpacer" role="rowgroup"><div id="tblBody" role="presentation"></div></div>
+          </div>
+        </div>
       </div>
       <div id="trackPlots" class="empty">
         <div class="empty-msg dim">Select tracks (click a bead, draw an ROI, or click table rows) to plot them.</div>
@@ -289,15 +297,16 @@
           </div>
         </details>
       </div>
+      <div id="dfCoords" class="hint"></div>
       <div id="dfInfo" class="hint df-info"></div>
       <div id="plotDeform" class="plot"></div>
     </div>
   </section>
 </main>
 
-<div id="help" class="modal hidden">
+<dialog id="help" class="modal" aria-labelledby="helpTitle">
   <div class="modal-body">
-    <h3>DH-Tracker</h3>
+    <h3 id="helpTitle">DH-Tracker</h3>
     <ul class="help-list">
       <li><a href="https://www.weisslab.ca" target="_blank" rel="noopener">www.WeissLab.ca</a></li>
       <li><b>Movie:</b> scroll to zoom, drag to pan, click a bead to select its track.</li>
@@ -310,11 +319,11 @@
     </ul>
     <button id="helpClose">close</button>
   </div>
-</div>
+</dialog>
 
-<div id="anModal" class="modal hidden">
+<dialog id="anModal" class="modal" aria-labelledby="anTitle">
   <div class="modal-body an">
-    <div class="an-head"><h3>New analysis</h3><button id="anClose" class="icon" title="Close (the analysis keeps running)">✕</button></div>
+    <div class="an-head"><h3 id="anTitle">New analysis</h3><button id="anClose" class="icon" title="Close (the analysis keeps running)">✕</button></div>
     <div id="anForm">
       <section class="an-step" id="anStep1">
         <div class="an-step-h"><span class="an-num">1</span><span class="an-step-t">Calibration</span><span id="anState1" class="an-state"></span></div>
@@ -423,9 +432,9 @@
       </div>
     </div>
   </div>
-</div>
+</dialog>
 
-<div id="fbModal" class="modal hidden">
+<dialog id="fbModal" class="modal" aria-labelledby="fbTitle">
   <div class="modal-body fb">
     <div class="an-head"><h3 id="fbTitle">Choose a file</h3><button id="fbClose" class="icon" title="Cancel">✕</button></div>
     <div id="fbCrumbs" class="fb-crumbs"></div>
@@ -435,8 +444,8 @@
       <button id="fbCancel">Cancel</button><button id="fbFolder" class="hidden">Use this folder</button><button id="fbOk" class="primary" disabled>Select</button>
     </div>
   </div>
-</div>
-<div id="toasts"></div>
+</dialog>
+<div id="toasts" aria-live="polite"></div>
 <script type="module" src="js/main.js"></script>
 </body>
 </html>

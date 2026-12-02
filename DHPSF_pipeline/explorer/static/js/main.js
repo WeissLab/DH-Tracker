@@ -1,7 +1,7 @@
 // Entry point: loads data, wires UI controls, playback, selection, tracking, export.
 import { S, PX_UM, setPxUm, withRun } from './state.js';
 import { on, emit, $, $$, clamp, debounce, toast, downloadUrl, startTask, nextPaint, fetchJsonProgress } from './util.js';
-import { buildDataset, applyFilters, filteredRows, rowAt, setCoords, buildDrift, subsetJson, origRow } from './data.js';
+import { buildDataset, applyFilters, filteredRows, rowAt, setCoords, buildDrift, subsetJson, origRow, positionLabel } from './data.js';
 import * as M from './movie.js';
 import { initPlots, download3D, perf as plotPerf } from './plots.js';
 import { initTable } from './table.js';
@@ -191,15 +191,20 @@ function updateBadges() {
     ['corr', 'correction', 'Lateral correction: remove the calibrated sideways shift of the bead midpoint with depth (xCorrected/yCorrected). Click to toggle.', S.ds && S.ds.has.corrCols],
     ['xy', 'XY stab', 'XY stabilization: remove whole-field XY shake (median bead motion per frame); the movie frames are shifted too. Click to toggle.', !!S.drift],
     ['z', 'Z stab', 'Z stabilization: remove whole-field z drift (median bead z change, smoothed over time). Click to toggle.', !!S.drift],
-    ['refined', 'refined', 'Refined positions: Kalman smoother over each whole track (motion analysis). Click to toggle.', hasRefined() && S.coords.refined],
+    ['refined', 'Kalman', 'Use Kalman-smoothed positions where available for track analysis. Movie markers show measured XY.', hasRefined()],
   ];
   for (const [key, text, tip, available] of toggles) {
     if (!available) continue;
-    b.push(`<span class="badge toggle${S.coords[key] ? '' : ' off'}" data-coord="${key}" title="${tip}">${text} ${S.coords[key] ? 'on' : 'off'}</span>`);
+    b.push(`<button class="badge toggle${S.coords[key] ? '' : ' off'}" data-coord="${key}" aria-pressed="${!!S.coords[key]}" title="${tip}">${text} ${S.coords[key] ? 'on' : 'off'}</button>`);
   }
   if (S.tracking) b.push(`<span class="badge warn" title="Track ids from re-tracking (${S.tracking.summary.method}); Controls › Tracking to reset">re-tracked · ${S.tracking.summary.method}</span>`);
   if (S.F && S.ds && S.F.nTracks < S.ds.ids.length) b.push(`<span class="badge" title="Filters active (Controls › Filters)">${S.F.nTracks}/${S.ds.ids.length} tracks</span>`);
+  const focused = document.activeElement?.dataset.coord;
   $('#badges').innerHTML = b.join('');
+  if (focused) $('#badges').querySelector(`[data-coord="${focused}"]`)?.focus({ preventScroll: true });
+  $('#moviePositions').textContent = S.ds ? (S.coords.xy ? 'Measured XY · stabilized' : 'Measured XY') : '';
+  $('#trackCoords').textContent = S.ds ? positionLabel(S.ds.coords) : '';
+  $('#v3Coords').textContent = $('#trackCoords').textContent;
 }
 
 // ------------------------------------------------------------------ frames / playback
@@ -335,6 +340,7 @@ function invertSel() {
 }
 on('gotoTrack', (id) => {
   const k = S.ds.kOf.get(id); if (k === undefined) return;
+  if (compactView.matches) { setPanel(false); $('#movieCanvas').focus(); }
   let r = rowAt(S.F, k, S.frame);
   if (r < 0) { const rows = S.F.tRows[k].length ? S.F.tRows[k] : S.ds.trackRows[k]; r = rows[0]; setFrame(S.ds.frame[r]); }
   M.centerOn(S.ds.ux[r], S.ds.uy[r], 1.5);
@@ -342,7 +348,9 @@ on('gotoTrack', (id) => {
 });
 
 // ------------------------------------------------------------------ drawer / panel
+const compactView = window.matchMedia('(max-width: 720px)');
 function setDrawer(open) {
+  if (open && compactView.matches) setPanel(false);
   S.ui.drawer = open;
   $('#drawer').classList.toggle('closed', !open);
   $('#drawer').setAttribute('aria-hidden', String(!open));
@@ -351,19 +359,33 @@ function setDrawer(open) {
 function setPanel(show) {
   S.ui.panel = show;
   $('#layout').classList.toggle('nopanel', !show);
+  $('#btnPanel').setAttribute('aria-pressed', String(show));
+  $$('.tab').forEach((b) => {
+    const active = b.dataset.tab === (show ? S.ui.tab : 'movie');
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
   emit('panel');
 }
-const hasRefined = () => !!(S.ds && S.ds.has.refDx && !S.tracking);
+const hasRefined = () => !!(S.ds?.has.refDx && S.ds.has.refDy && S.ds.has.refDz && !S.tracking);
 function toggleCoord(key) {
   const available = key === 'corr' ? S.ds && S.ds.has.corrCols : key === 'refined' ? hasRefined() : !!S.drift;
   if (!available) return toast(key === 'corr' ? 'No lateral-corrected columns in this file' : key === 'refined' ? 'No refined positions (run the motion analysis)' : 'No drift file for this movie', 'err');
   changeCoords({ [key]: !S.coords[key] });
-  toast(`coordinates: ${S.ds ? S.ds.coordLabel : ''}`);
 }
 
 // Draggable divider between the movie and the side panel; width remembered per browser.
 function initSplitter() {
   const layout = $('#layout'), bar = $('#splitter');
+  let desktopPanel = S.ui.panel;
+  const adapt = () => {
+    if (compactView.matches) desktopPanel = S.ui.panel;
+    layout.classList.toggle('compact', compactView.matches);
+    $('#btnPanel').classList.toggle('hidden', compactView.matches);
+    setPanel(compactView.matches ? false : desktopPanel);
+  };
+  adapt();
+  compactView.addEventListener('change', adapt);
   const apply = (px) => layout.style.setProperty('--panel-w', px == null ? '' : `${Math.round(px)}px`);
   try { const saved = parseFloat(localStorage.getItem('dhpsf.panelWidth')); if (saved > 0) apply(saved); } catch (e) { /* storage unavailable */ }
   bar.addEventListener('pointerdown', (e) => {
@@ -390,14 +412,13 @@ function initSplitter() {
 }
 
 function setTab(tab) {
+  if (tab === 'movie') { setPanel(false); return; }
+  if (compactView.matches && S.ui.drawer) setDrawer(false);
   S.ui.tab = tab;
-  if (!S.ui.panel) setPanel(true);
-  $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $('#pane3d').classList.toggle('hidden', tab !== '3d');
   $('#paneTracks').classList.toggle('hidden', tab !== 'tracks');
   $('#paneDeform').classList.toggle('hidden', tab !== 'deform');
-  // let layout settle before plotting into the newly visible pane
-  setTimeout(() => emit('panel'), 0);
+  setPanel(true);
 }
 
 // ------------------------------------------------------------------ UI bindings
@@ -576,9 +597,9 @@ function bindUI() {
   $('#ex3d').onclick = () => { if (S.ui.tab !== '3d' || !S.ui.panel) setTab('3d'); setTimeout(download3D, 400); };
 
   // help
-  $('#btnHelp').onclick = () => $('#help').classList.toggle('hidden');
-  $('#helpClose').onclick = () => $('#help').classList.add('hidden');
-  $('#help').addEventListener('click', (e) => { if (e.target.id === 'help') $('#help').classList.add('hidden'); });
+  $('#btnHelp').onclick = () => $('#help').showModal();
+  $('#helpClose').onclick = () => $('#help').close();
+  $('#help').addEventListener('click', (e) => { if (e.target.id === 'help') $('#help').close(); });
 
   window.addEventListener('keydown', onKey);
   // ☰ › Help: README pages and the video guide, in a new tab
@@ -848,11 +869,10 @@ async function exportRois() {
 // polygon ROI, and Esc to close the help.
 function onKey(e) {
   if (e.key === 'F1') { e.preventDefault(); window.open('/readme', '_blank'); return; }   // the README, anywhere
-  if (isModalOpen() && e.key !== 'Escape') return;
+  if (isModalOpen() || e.defaultPrevented) return;
   const t = e.target;
   if (t && ((t.tagName === 'INPUT' && t.type !== 'range' && t.type !== 'checkbox') || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
   if (M.polyKey(e.key, e)) { e.preventDefault(); return; }
-  if (e.key === 'Escape' && !$('#help').classList.contains('hidden')) $('#help').classList.add('hidden');
 }
 
 // ------------------------------------------------------------------ runs (result sets)
@@ -918,6 +938,7 @@ async function loadRun(id = S.run, request = ++runRequest) {
   movieRequest++;
   retrackRequest++;
   S.movies = movies; S.run = run;
+  document.body.classList.toggle('empty-workspace', movies.length === 0);
   S.movie = null; S.info = null; S.json = null; S.ds = null; S.F = null; S.drift = null; S.rej = null; S.shortDs = null;
   S.tracking = null; S.sel = new Set(); S.rois = [];
   S.filters = { minLen: 1, zMin: null, zMax: null, validOnly: false, recovered: 'all', fStart: 1, fEnd: 1, minBright: 0, motion: 'all' };
@@ -940,6 +961,7 @@ async function loadRun(id = S.run, request = ++runRequest) {
     if (!movies.length) {          // e.g. a new installation: nothing analysed yet
       $('#dataInfo').textContent = 'no analyses yet';
       $('#emptyState').classList.remove('hidden');
+      if (compactView.matches) setPanel(false);
     } else {
       $('#dataInfo').textContent = 'movie files not found';
       toast(`The movie files of this result set were not found (moved or renamed?):\n${movies.map((m) => m.path).join('\n')}`, 'err', 15000);
@@ -956,7 +978,6 @@ async function boot() {
   initTable();
   bindUI();
   $('#runSel').addEventListener('change', (e) => selectRun(e.target.value));
-  $('#emptyNew').onclick = () => $('#btnNewAnalysis').click();
   // newly finished runs appear when the list is opened; another tab's switch is undone on return
   $('#runSel').addEventListener('pointerdown', () => { if (document.activeElement !== $('#runSel')) syncRun(); });
   window.addEventListener('focus', syncRun);

@@ -203,7 +203,15 @@ export function toast(msg, kind = 'info', ms = 4000) {
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.textContent = msg;
-  document.getElementById('toasts').appendChild(el);
+  const dialog = document.activeElement?.closest('dialog[open]');
+  let host = dialog ? dialog.querySelector('.dialog-toasts') : document.getElementById('toasts');
+  if (!host) {
+    host = document.createElement('div');
+    host.className = 'dialog-toasts';
+    host.setAttribute('aria-live', 'polite');
+    dialog.appendChild(host);
+  }
+  host.appendChild(el);
   setTimeout(() => el.remove(), ms);
 }
 
